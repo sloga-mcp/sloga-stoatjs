@@ -1108,15 +1108,25 @@ export async function handleEvent(
           channelId,
         };
 
+        // `channel` last: the update data never moves the row
+        const { editedAt, ...fields } = hydrate(
+          "message",
+          { ...event.data, channel: channelId },
+          client,
+          false,
+        );
+
         client.messages.updateUnderlyingObject(event.id, {
-          // `channel` last: the update data never moves the row
-          ...hydrate(
-            "message",
-            { ...event.data, channel: channelId },
-            client,
-            false,
-          ),
-          editedAt: new Date(),
+          ...fields,
+          // Only an edit carries `edited`. A pin, cleared reactions or the
+          // attachments left after some were removed are not edits
+          ...(event.data.edited != null && {
+            // The server's time, or now when it does not parse
+            editedAt:
+              editedAt && !Number.isNaN(editedAt.getTime())
+                ? editedAt
+                : new Date(),
+          }),
         });
 
         // Apply cleared fields (e.g. a component edit-response retiring

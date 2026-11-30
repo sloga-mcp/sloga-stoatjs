@@ -201,7 +201,8 @@ const CASES: Case[] = [
       type: "MessageUpdate",
       id,
       channel: DM,
-      data: { content: FORGED },
+      // A real edit always carries `edited`
+      data: { content: FORGED, edited: "2026-01-02T03:04:05.000Z" },
     }),
     applied: {
       exists: true,

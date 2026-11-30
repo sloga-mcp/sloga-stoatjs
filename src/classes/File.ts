@@ -39,13 +39,20 @@ export class File {
   readonly size?: number;
 
   /**
+   * When the server will delete this file, if it will
+   */
+  readonly expiresAt?: Date;
+
+  /**
    * Construct File
    * @param client Client
    * @param file File
    */
   constructor(
     client: Client,
-    file: Pick<APIFile, "_id" | "tag" | "metadata"> & Partial<APIFile>,
+    // `expires_at` is not in the pinned stoat-api types
+    file: Pick<APIFile, "_id" | "tag" | "metadata"> &
+      Partial<APIFile> & { expires_at?: string | null },
   ) {
     this.#client = client;
     this.id = file._id;
@@ -54,6 +61,13 @@ export class File {
     this.metadata = file.metadata;
     this.contentType = file.content_type;
     this.size = file.size;
+
+    // Only a string that parses: `new Date(null)` would be 1970
+    const expiresAt: unknown = file.expires_at;
+    if (typeof expiresAt === "string" && expiresAt !== "") {
+      const date = new Date(expiresAt);
+      if (!Number.isNaN(date.getTime())) this.expiresAt = date;
+    }
   }
 
   /**

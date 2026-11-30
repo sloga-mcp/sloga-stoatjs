@@ -539,7 +539,8 @@ test("MessageUpdate whose data carries a channel never moves the row", async () 
     type: "MessageUpdate",
     id: NEW,
     channel: Z,
-    data: { content: "edited", channel: X },
+    // A real edit always carries `edited`
+    data: { content: "edited", channel: X, edited: "2026-01-02T03:04:05.000Z" },
   });
   await h.fire({
     type: "MessageUpdate",
@@ -605,7 +606,8 @@ test("control: an update and an append that name the row's own channel still lan
     type: "MessageUpdate",
     id: NEW,
     channel: Z,
-    data: { content: "edited" },
+    // A real edit always carries `edited`
+    data: { content: "edited", edited: "2026-01-02T03:04:05.000Z" },
   });
   await h.fire({
     type: "MessageAppend",
