@@ -1109,7 +1109,7 @@ export async function handleEvent(
         };
 
         // `channel` last: the update data never moves the row
-        const { editedAt, ...fields } = hydrate(
+        const { editedAt, ephemeralExpiresAt, ...fields } = hydrate(
           "message",
           { ...event.data, channel: channelId },
           client,
@@ -1118,6 +1118,10 @@ export async function handleEvent(
 
         client.messages.updateUnderlyingObject(event.id, {
           ...fields,
+          // The deletion time is set at send and never withdrawn: only an
+          // update whose `ephemeral.expires_at` parses sets or moves it. A
+          // missing, null or malformed one leaves it as it was
+          ...(ephemeralExpiresAt !== undefined && { ephemeralExpiresAt }),
           // Only an edit carries `edited`. A pin, cleared reactions or the
           // attachments left after some were removed are not edits
           ...(event.data.edited != null && {

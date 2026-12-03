@@ -4,7 +4,6 @@ import type {
   Message as APIMessage,
   MessageWebhook as APIMessageWebhook,
   DataEditMessage,
-  DataMessageSend,
   Masquerade,
 } from "stoat-api";
 import { decodeTime, ulid } from "ulid";
@@ -13,6 +12,7 @@ import type { Client } from "../Client.js";
 import type { MessageCollection } from "../collections/MessageCollection.js";
 import { MessageFlags, messageFlagAtPosition } from "../hydration/message.js";
 import type { PlainWriteKind } from "../lib/encryptedOnly.js";
+import type { DataMessageSendWithEphemeral } from "../lib/ephemeral.js";
 import {
   type EncryptedPayload,
   ProtectedChannelEditRefused,
@@ -191,6 +191,14 @@ export class Message {
    */
   get editedAt(): Date | undefined {
     return this.#collection.getUnderlyingObject(this.id).editedAt;
+  }
+
+  /**
+   * When the server will delete this message, for a disappearing direct
+   * message; `undefined` for any other message
+   */
+  get ephemeralExpiresAt(): Date | undefined {
+    return this.#collection.getUnderlyingObject(this.id).ephemeralExpiresAt;
   }
 
   /**
@@ -947,7 +955,7 @@ export class Message {
   reply(
     data:
       | string
-      | (Omit<DataMessageSend, "nonce"> & {
+      | (Omit<DataMessageSendWithEphemeral, "nonce"> & {
           nonce?: string;
         }),
     mention = true,

@@ -26,6 +26,10 @@ import {
 } from "../lib/encryptedMessage.js";
 import type { PlainWriteKind } from "../lib/encryptedOnly.js";
 import {
+  type DataMessageSendWithEphemeral,
+  assertEphemeralSendable,
+} from "../lib/ephemeral.js";
+import {
   ProtectedChannelUnavailable,
   assertProtectedSendable,
 } from "../lib/protected.js";
@@ -795,11 +799,16 @@ export class Channel {
    * @returns Sent message
    */
   async sendMessage(
-    data: string | DataMessageSend,
+    data: string | DataMessageSendWithEphemeral,
     idempotencyKey: string = ulid(),
   ): Promise<Message> {
-    const msg: DataMessageSend =
+    const msg: DataMessageSendWithEphemeral =
       typeof data === "string" ? { content: data } : data;
+
+    // A disappearing timer goes out as the caller gave it, or the send is
+    // refused before any request: dropping a bad one would send a message
+    // that never disappears. The server checks the range and the channel.
+    if (msg.ephemeral !== undefined) assertEphemeralSendable(msg.ephemeral);
 
     // Mark as silent message
     if (msg.content?.startsWith("@silent ")) {
@@ -857,7 +866,7 @@ export class Channel {
     // set; stripping here is defense in depth for adapter-less builds)
     const { e2eeAttachments: _e2eeAttachments, ...plainMsg } = msg as {
       e2eeAttachments?: string[];
-    } & DataMessageSend;
+    } & DataMessageSendWithEphemeral;
 
     // Reached only when no adapter sent the message encrypted
     this.#guardPlainWrite("send");
@@ -879,6 +888,28 @@ export class Channel {
       message,
       true,
     );
+
+    // The `Message` event can store this row before the answer arrives, and
+    // getOrCreate then keeps that copy. An event server that predates the
+    // timer drops `ephemeral` from the event, so the row would read as a
+    // timed send the server ignored. Fill a missing deletion time from the
+    // answer; never clear or move one the row already has.
+    const answered = (message as { ephemeral?: unknown }).ephemeral;
+    if (answered != null && sent.ephemeralExpiresAt === undefined) {
+      const { ephemeralExpiresAt } = hydrate(
+        "message",
+        { ephemeral: answered } as never,
+        this.#collection.client,
+        false,
+      );
+      if (ephemeralExpiresAt !== undefined) {
+        this.#collection.client.messages.updateUnderlyingObject(
+          message._id,
+          "ephemeralExpiresAt",
+          ephemeralExpiresAt,
+        );
+      }
+    }
 
     // The server has already acked the channel for us; mirror it locally.
     this.noteOwnMessage(message._id);

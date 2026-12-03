@@ -21,6 +21,10 @@ import type {
   SoftResState,
 } from "../classes/SoftRes.js";
 import { SystemMessage } from "../classes/SystemMessage.js";
+import {
+  type MessageEphemeralWire,
+  parseEphemeralExpiresAt,
+} from "../lib/ephemeral.js";
 import type { Merge } from "../lib/merge.js";
 import {
   type EncryptedPayload,
@@ -102,6 +106,13 @@ export type HydratedMessage = {
    */
   ephemeral?: boolean;
   /**
+   * When the server will delete this message (a disappearing direct
+   * message), from the wire `ephemeral.expires_at`. Only a string that
+   * parses sets it. Unrelated to the local `ephemeral` marker above: the
+   * wire `ephemeral` lands here and never there.
+   */
+  ephemeralExpiresAt?: Date;
+  /**
    * End-to-end encrypted payload of a Protected-channel row, kept as the
    * server sent it for the E2EE adapter to decrypt. Its presence marks the
    * row protected (the server refuses it elsewhere), so the server-controlled
@@ -119,6 +130,7 @@ type MessageInput = Merge<Message> & {
   forwarded?: ForwardedSnapshotData;
   crosspost?: CrosspostInfoData;
   encrypted?: EncryptedPayload;
+  ephemeral?: MessageEphemeralWire | null;
 };
 
 /**
@@ -278,6 +290,8 @@ export const messageHydration: Hydrate<
     forwarded: "forwarded",
     crosspost: "crosspost",
     encrypted: "encrypted",
+    // The disappearing-message timer, never the local `ephemeral` marker
+    ephemeral: "ephemeralExpiresAt",
   },
   functions: withProtectedStripping({
     id: (message) => message._id,
@@ -347,8 +361,11 @@ export const messageHydration: Hydrate<
     softresState: () => undefined,
     // Deliberately ignores wire data (a hostile server must not be able to
     // stamp persisted messages "ephemeral"); the
-    // InteractionEphemeralMessage handler sets the flag directly.
+    // InteractionEphemeralMessage handler sets the flag directly. The wire
+    // `ephemeral` is mapped to `ephemeralExpiresAt` and never reaches this.
     ephemeral: () => undefined,
+    // Only a string that parses: `new Date(null)` would be 1970
+    ephemeralExpiresAt: (message) => parseEphemeralExpiresAt(message.ephemeral),
     // Kept as-is for the E2EE adapter (plan 4.1); never interpreted here.
     encrypted: (message) => message.encrypted ?? undefined,
   }),
