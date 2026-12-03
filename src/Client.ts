@@ -2221,8 +2221,8 @@ export class Client extends AsyncEventEmitter<Events> {
    * direct message had a mark. Warning the user first is the app's job.
    *
    * Like {@link fetchEncryptedDmMarks}, this only feeds the server's guard:
-   * it never changes the app's own encrypted state, and a cleared mark never
-   * means plain text is allowed.
+   * clearing never changes the app's own encrypted state for the
+   * conversation, and the app still decides for itself whether to send plain.
    *
    * The server consumes the MFA ticket before the route runs, so call
    * {@link fetchEncryptedDmMarks} first: it answers `FeatureDisabled` the
