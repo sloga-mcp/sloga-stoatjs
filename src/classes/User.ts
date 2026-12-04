@@ -278,6 +278,32 @@ export class User {
   }
 
   /**
+   * Whether this is a temporary guest account, one that joined a single
+   * server from an invite link without signing up.
+   *
+   * Set by the server and public. A guest whose details arrived malformed
+   * is still a guest.
+   */
+  get guest(): boolean {
+    return this.#collection.getUnderlyingObject(this.id).guestInfo != null;
+  }
+
+  /**
+   * When the guest account is removed, unless it is turned into a full
+   * account first
+   */
+  get guestExpiresAt(): Date | undefined {
+    return this.#collection.getUnderlyingObject(this.id).guestInfo?.expiresAt;
+  }
+
+  /**
+   * The only server this guest may be in
+   */
+  get guestServerId(): string | undefined {
+    return this.#collection.getUnderlyingObject(this.id).guestInfo?.serverId;
+  }
+
+  /**
    * Whether this user is ourselves
    */
   get self(): boolean {
@@ -330,8 +356,35 @@ export class User {
 
   /**
    * Permissions against this user
+   *
+   * Worked out locally, so the guest rules of the backend's
+   * calculate_user_permissions are repeated here. The server still makes
+   * the real decision on every request.
    */
   get permission(): number {
+    // toward yourself the guest rules do not apply, so a guest keeps the
+    // same full permission over their own user that everyone else has
+    const sessionUser = this.#collection.client.user;
+    if (sessionUser?.id === this.id) return this.#permissionIgnoringGuests;
+
+    // a guest has no permissions toward any other user, so no DMs, friend
+    // requests or profiles
+    if (sessionUser?.guest) return 0;
+
+    // nobody else can message a guest; Access stays so that the guest's
+    // name and avatar still load
+    if (this.guest) {
+      return this.#permissionIgnoringGuests & UserPermission.Access;
+    }
+
+    return this.#permissionIgnoringGuests;
+  }
+
+  /**
+   * Permissions against this user from relationship and mutual servers or
+   * groups alone, before the guest rules
+   */
+  get #permissionIgnoringGuests(): number {
     let permissions = 0;
     switch (this.relationship) {
       case "Friend":

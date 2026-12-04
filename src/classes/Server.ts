@@ -12,6 +12,7 @@ import type {
   DataCreateServerChannel,
   DataEditRole,
   DataEditServer,
+  FieldsServer,
   Override,
   OverrideField,
   Role,
@@ -44,6 +45,22 @@ import { User } from "./User.js";
  */
 export type ServerChannelCreateData = Omit<DataCreateServerChannel, "voice"> & {
   voice?: VoiceEditData;
+};
+
+/**
+ * Body accepted by `Server.edit`.
+ *
+ * stoat-api's generated `DataEditServer` predates guest access, so the guest
+ * fields and the extra `remove` name are added here. A plain
+ * `DataEditServer` is still accepted.
+ */
+export type ServerEditData = Omit<DataEditServer, "remove"> & {
+  /** Let people join as temporary guests from an invite link */
+  allow_guests?: boolean;
+  /** Id of the voice channel a guest is placed in on arrival */
+  guest_voice_channel?: string;
+  /** Fields to remove; `GuestVoiceChannel` clears the arrival channel */
+  remove?: (FieldsServer | "GuestVoiceChannel")[];
 };
 
 /**
@@ -234,6 +251,33 @@ export class Server {
    */
   get afkTimeout(): number | undefined {
     return this.#collection.getUnderlyingObject(this.id).afkTimeout;
+  }
+
+  /**
+   * Whether the owner lets people join this server as temporary guests
+   * from an invite link, without an account. Anything other than an
+   * explicit `true` from the server reads as off.
+   */
+  get allowGuests(): boolean {
+    return this.#collection.getUnderlyingObject(this.id).allowGuests === true;
+  }
+
+  /**
+   * Id of the voice channel a guest is placed in on arrival;
+   * `undefined` = none chosen, guests land in text only.
+   */
+  get guestVoiceChannelId(): string | undefined {
+    return this.#collection.getUnderlyingObject(this.id).guestVoiceChannelId;
+  }
+
+  /**
+   * The voice channel a guest is placed in on arrival. `undefined` when
+   * none is chosen, or when the chosen channel is not in the cache (for
+   * example it was deleted, or we cannot see it).
+   */
+  get guestVoiceChannel(): Channel | undefined {
+    const id = this.guestVoiceChannelId;
+    return id ? this.#collection.client.channels.get(id) : undefined;
   }
 
   /**
@@ -467,21 +511,48 @@ export class Server {
 
   /**
    * Edit a server
+   *
+   * The guest settings are sent like any other field: `allow_guests` turns
+   * guest joins on or off and `guest_voice_channel` picks the channel guests
+   * arrive in. To go back to no arrival channel send
+   * `remove: ["GuestVoiceChannel"]`, not a null id.
+   *
+   * Only the keys present in the server's reply are applied here. A removed
+   * field is absent from the reply, so its old value stays in the cache until
+   * the `ServerUpdate` event that lists it under `clear` arrives. This is
+   * the same for every removable field, the AFK channel included.
+   *
+   * `allowGuests` is the one exception. The reply is the whole server, and
+   * the backend leaves `allow_guests` out of it whenever guests are off, so
+   * a missing key means off. It is set from the reply after every edit,
+   * whatever the edit changed: only a real `true` keeps guests on. Without
+   * this, turning guests off would leave the cache saying guests are still
+   * allowed until the `ServerUpdate` event arrived.
    * @param data Changes
    */
-  async edit(data: DataEditServer): Promise<void> {
-    this.#collection.updateUnderlyingObject(
-      this.id,
-      hydrate(
-        "server",
-        await this.#collection.client.api.patch(
-          `/servers/${this.id as ""}`,
-          data,
-        ),
-        this.#collection.client,
-        false,
-      ),
+  async edit(data: ServerEditData): Promise<void> {
+    const reply = await this.#collection.client.api.patch(
+      `/servers/${this.id as ""}`,
+      // The body is sent as given. The cast only satisfies the generated
+      // type, which does not know the guest fields
+      data as DataEditServer,
     );
+
+    batch(() => {
+      this.#collection.updateUnderlyingObject(
+        this.id,
+        hydrate("server", reply, this.#collection.client, false),
+      );
+
+      // Strict, and not limited to edits that name `allow_guests`: the reply
+      // is a full server object whose `allow_guests` key is absent exactly
+      // when guests are off, so anything but a real `true` means off
+      this.#collection.updateUnderlyingObject(
+        this.id,
+        "allowGuests",
+        (reply as { allow_guests?: unknown }).allow_guests === true,
+      );
+    });
   }
 
   /**

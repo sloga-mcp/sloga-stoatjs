@@ -41,6 +41,7 @@ import { UNREAD_COUNT_CAP } from "../hydration/channelUnread.js";
 import type { WatchSessionData } from "../lib/watch.js";
 import { hydrate } from "../hydration/index.js";
 import type { HydratedMessage } from "../hydration/message.js";
+import { type GuestInfo, parseGuestInfo } from "../hydration/user.js";
 import {
   PROTECTED_STRIPPED_FIELDS,
   carriesEncrypted,
@@ -838,6 +839,24 @@ function applyProtectedHistory(
 }
 
 /**
+ * Whether two guest states are the same: both not a guest, or both a guest
+ * with the same expiry time and the same server.
+ * @param a One guest state
+ * @param b The other
+ */
+function sameGuestInfo(
+  a: GuestInfo | undefined,
+  b: GuestInfo | undefined,
+): boolean {
+  if (!a || !b) return !a && !b;
+
+  return (
+    a.expiresAt?.getTime() === b.expiresAt?.getTime() &&
+    a.serverId === b.serverId
+  );
+}
+
+/**
  * Handle an event for the Client
  * @param client Client
  * @param event Event
@@ -902,6 +921,24 @@ export async function handleEvent(
                   );
                 }
               }
+
+              // Guest status is refreshed the same way. When a guest turns
+              // into a full account, the upgrade reaches this session as a
+              // reconnect, so the Ready object is the source of truth for
+              // the guest flag. An absent key means not a guest. Written
+              // only on a change, so a plain reconnect wakes no reader, and
+              // as a whole object, so old details are replaced, not merged.
+              const guest = parseGuestInfo((user as { guest?: unknown }).guest);
+              if (
+                !sameGuestInfo(
+                  client.users.getUnderlyingObject(user._id).guestInfo,
+                  guest,
+                )
+              ) {
+                client.users.updateUnderlyingObject(user._id, {
+                  guestInfo: guest,
+                });
+              }
             }
 
             if (u.relationship === "User") {
@@ -912,7 +949,44 @@ export async function handleEvent(
 
         if (event.servers) {
           for (const server of event.servers) {
+            const known =
+              client.servers.has(server._id) &&
+              !client.servers.isPartial(server._id);
             client.servers.getOrCreate(server._id, server);
+
+            // A known server is kept as cached too, so a guest setting
+            // changed while the socket was down would stay stale. Refresh
+            // the two guest fields from the full object: an absent
+            // `allow_guests` means off, an absent `guest_voice_channel`
+            // means none. Written only on a change.
+            if (known) {
+              const wire = server as {
+                allow_guests?: unknown;
+                guest_voice_channel?: unknown;
+              };
+              const cached = client.servers.getUnderlyingObject(server._id);
+
+              const allowGuests = wire.allow_guests === true;
+              if (cached.allowGuests !== allowGuests) {
+                client.servers.updateUnderlyingObject(
+                  server._id,
+                  "allowGuests",
+                  allowGuests,
+                );
+              }
+
+              const guestVoiceChannelId =
+                typeof wire.guest_voice_channel === "string"
+                  ? wire.guest_voice_channel
+                  : undefined;
+              if (cached.guestVoiceChannelId !== guestVoiceChannelId) {
+                client.servers.updateUnderlyingObject(
+                  server._id,
+                  "guestVoiceChannelId",
+                  guestVoiceChannelId,
+                );
+              }
+            }
           }
         }
 
@@ -1626,6 +1700,11 @@ export async function handleEvent(
               case "AfkTimeout" as string:
                 changes["afkTimeout"] = undefined;
                 break;
+              // NOTE: the remove-enum variant is `GuestVoiceChannel`, the
+              // field is `guest_voice_channel`.
+              case "GuestVoiceChannel" as string:
+                changes["guestVoiceChannelId"] = undefined;
+                break;
             }
           }
         }
@@ -1841,6 +1920,12 @@ export async function handleEvent(
                 break;
               case "Cipher":
                 changes["cipher"] = undefined;
+                break;
+              // The server does not send this yet: an upgraded guest
+              // reconnects and Ready drops the status. Handled here so a
+              // later server that clears it in an update is understood.
+              case "Guest":
+                changes["guestInfo"] = undefined;
                 break;
             }
           }

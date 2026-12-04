@@ -40,16 +40,23 @@ export type HydratedServer = {
   afkChannelId?: string;
   /** Idle timeout in SECONDS before a member is moved to the AFK channel */
   afkTimeout?: number;
+  /** Whether the owner lets guests into this server; `false` unless turned on */
+  allowGuests: boolean;
+  /** Id of the voice channel guests land in; `undefined` = none designated */
+  guestVoiceChannelId?: string;
 };
 
 export const serverHydration: Hydrate<
-  // `discovery_requested` / `voice_region` / `afk_channel_id` / `afk_timeout`
-  // are additive; stoat-api predates them.
+  // `discovery_requested` / `voice_region` / `afk_channel_id` / `afk_timeout` /
+  // `allow_guests` / `guest_voice_channel` are additive; stoat-api predates
+  // them.
   APIServer & {
     discovery_requested?: boolean;
     voice_region?: string;
     afk_channel_id?: string | null;
     afk_timeout?: number | null;
+    allow_guests?: boolean;
+    guest_voice_channel?: string | null;
   },
   HydratedServer
 > = {
@@ -63,6 +70,8 @@ export const serverHydration: Hydrate<
     voice_region: "voiceRegion",
     afk_channel_id: "afkChannelId",
     afk_timeout: "afkTimeout",
+    allow_guests: "allowGuests",
+    guest_voice_channel: "guestVoiceChannelId",
   },
   functions: {
     id: (server) => server._id,
@@ -90,13 +99,21 @@ export const serverHydration: Hydrate<
     voiceRegion: (server) => server.voice_region ?? undefined,
     afkChannelId: (server) => server.afk_channel_id ?? undefined,
     afkTimeout: (server) => server.afk_timeout ?? undefined,
+    // Strict: only a real `true` from the server turns guests on
+    allowGuests: (server) => server.allow_guests === true,
+    guestVoiceChannelId: (server) => server.guest_voice_channel ?? undefined,
   },
+  // These keys are spread into the INPUT, so each one only makes hydration
+  // run the function of the same name; the value comes from that function
+  // (reading the wire object), not from what is written here.
   initialHydration: () => ({
     channelIds: new ReactiveSet(),
     roles: new ReactiveMap(),
     voiceRegion: undefined,
     afkChannelId: undefined,
     afkTimeout: undefined,
+    allowGuests: false,
+    guestVoiceChannelId: undefined,
   }),
 };
 
