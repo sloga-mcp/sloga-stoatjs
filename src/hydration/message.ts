@@ -31,6 +31,7 @@ import {
   PROTECTED_STRIPPED_FIELDS,
   type ProtectedStrippedField,
   carriesEncrypted,
+  parseBlobIds,
   stripProtectedFlags,
 } from "../lib/protected.js";
 
@@ -119,6 +120,11 @@ export type HydratedMessage = {
    * fields in `PROTECTED_STRIPPED_FIELDS` are never stored alongside it.
    */
   encrypted?: EncryptedPayload;
+  /**
+   * Ids of the ciphertext blobs of a Protected-channel row's files (S3), kept
+   * for the E2EE adapter. Set when the row is stored and never by an update.
+   */
+  blobIds?: string[];
 };
 
 type MessageInput = Merge<Message> & {
@@ -131,6 +137,7 @@ type MessageInput = Merge<Message> & {
   crosspost?: CrosspostInfoData;
   encrypted?: EncryptedPayload;
   ephemeral?: MessageEphemeralWire | null;
+  blob_ids?: string[];
 };
 
 /**
@@ -269,8 +276,8 @@ function withProtectedStripping(functions: MessageFunctions): MessageFunctions {
 }
 
 export const messageHydration: Hydrate<
-  // `thread_id`/`command_context`/`components`/`encrypted` are additive;
-  // stoat-api 0.13.5 predates them.
+  // `thread_id`/`command_context`/`components`/`encrypted`/`blob_ids` are
+  // additive; stoat-api 0.13.5 predates them.
   MessageInput,
   HydratedMessage
 > = {
@@ -292,6 +299,7 @@ export const messageHydration: Hydrate<
     encrypted: "encrypted",
     // The disappearing-message timer, never the local `ephemeral` marker
     ephemeral: "ephemeralExpiresAt",
+    blob_ids: "blobIds",
   },
   functions: withProtectedStripping({
     id: (message) => message._id,
@@ -368,6 +376,7 @@ export const messageHydration: Hydrate<
     ephemeralExpiresAt: (message) => parseEphemeralExpiresAt(message.ephemeral),
     // Kept as-is for the E2EE adapter (plan 4.1); never interpreted here.
     encrypted: (message) => message.encrypted ?? undefined,
+    blobIds: (message) => parseBlobIds(message.blob_ids),
   }),
   initialHydration: () => ({
     reactions: new ReactiveMap(),

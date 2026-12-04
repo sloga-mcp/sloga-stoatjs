@@ -31,6 +31,7 @@ import {
 } from "../lib/ephemeral.js";
 import {
   ProtectedChannelUnavailable,
+  assertNoProtectedFiles,
   assertProtectedSendable,
 } from "../lib/protected.js";
 import {
@@ -40,6 +41,7 @@ import {
 import { Permission } from "../permissions/definitions.js";
 
 import type { ChannelWebhook } from "./ChannelWebhook.js";
+import type { ChannelSendData } from "./E2EE.js";
 import type { File } from "./File.js";
 import type { Message } from "./Message.js";
 import type { Server } from "./Server.js";
@@ -794,15 +796,17 @@ export class Channel {
 
   /**
    * Send a message
-   * @param data Either the message as a string or message sending route data
+   * @param data Either the message as a string or message sending route data;
+   *   `protectedFiles` (native local ids) is accepted in protected channels
+   *   only and throws `ProtectedFieldRefusedClient` anywhere else
    * @requires `SavedMessages`, `DirectMessage`, `Group`, `TextChannel`
    * @returns Sent message
    */
   async sendMessage(
-    data: string | DataMessageSendWithEphemeral,
+    data: string | (ChannelSendData & DataMessageSendWithEphemeral),
     idempotencyKey: string = ulid(),
   ): Promise<Message> {
-    const msg: DataMessageSendWithEphemeral =
+    const msg: ChannelSendData & DataMessageSendWithEphemeral =
       typeof data === "string" ? { content: data } : data;
 
     // A disappearing timer goes out as the caller gave it, or the send is
@@ -836,6 +840,10 @@ export class Channel {
       return e2ee.handleProtectedSend(this, msg, idempotencyKey);
     }
 
+    // Files encrypted for a protected channel go nowhere else: not to the
+    // DM / Group arms below and not to the plaintext route
+    assertNoProtectedFiles(msg);
+
     // E2EE choke point — every DM send passes through here BEFORE the
     // plaintext path. The native layer decides the conversation's mode
     // from local truth; a non-null result means the message went out
@@ -863,10 +871,14 @@ export class Channel {
 
     // Prepared encrypted-attachment ids must NEVER reach the plaintext
     // route (the adapter throws rather than returning null when they are
-    // set; stripping here is defense in depth for adapter-less builds)
-    const { e2eeAttachments: _e2eeAttachments, ...plainMsg } = msg as {
-      e2eeAttachments?: string[];
-    } & DataMessageSendWithEphemeral;
+    // set; stripping here is defense in depth for adapter-less builds).
+    // `protectedFiles` carries nothing here (refused above); only an empty
+    // list or null is left out of the body
+    const {
+      e2eeAttachments: _e2eeAttachments,
+      protectedFiles: _protectedFiles,
+      ...plainMsg
+    } = msg;
 
     // Reached only when no adapter sent the message encrypted
     this.#guardPlainWrite("send");
@@ -962,6 +974,7 @@ export class Channel {
     idempotencyKey: string = ulid(),
   ): Promise<Message> {
     this.#assertNotProtected();
+    assertNoProtectedFiles(data);
     this.#guardPlainWrite("poll");
     const message = (await this.#collection.apiReq(
       "POST",
@@ -996,6 +1009,7 @@ export class Channel {
     idempotencyKey: string = ulid(),
   ): Promise<Message> {
     this.#assertNotProtected();
+    assertNoProtectedFiles(data);
     this.#guardPlainWrite("softres");
     const message = (await this.#collection.apiReq(
       "POST",
@@ -1032,6 +1046,7 @@ export class Channel {
     idempotencyKey: string = ulid(),
   ): Promise<ScheduledMessageData> {
     this.#assertNotProtected();
+    assertNoProtectedFiles(data);
     this.#guardPlainWrite("schedule");
     const row = (await this.#collection.apiReq(
       "POST",
@@ -1334,6 +1349,7 @@ export class Channel {
     fromMessageId?: string,
   ): Promise<Channel> {
     this.#assertNotProtected();
+    assertNoProtectedFiles(data);
     const thread = (await this.#collection.apiReq(
       "POST",
       fromMessageId
@@ -1440,6 +1456,8 @@ export class Channel {
     data: DataCreateForumPost,
   ): Promise<{ post: Channel; message: Message }> {
     this.#assertNotProtected();
+    assertNoProtectedFiles(data);
+    assertNoProtectedFiles(data.message ?? {});
     const response = (await this.#collection.apiReq(
       "POST",
       `/channels/${this.id}/posts`,

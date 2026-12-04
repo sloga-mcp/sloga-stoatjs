@@ -1115,6 +1115,8 @@ export async function handleEvent(
           client,
           false,
         );
+        // A row's blob ids are set when it is stored; no update changes them
+        delete (fields as Partial<typeof fields>).blobIds;
 
         client.messages.updateUnderlyingObject(event.id, {
           ...fields,

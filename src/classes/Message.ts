@@ -17,6 +17,7 @@ import {
   type EncryptedPayload,
   ProtectedChannelEditRefused,
   ProtectedChannelUnavailable,
+  assertNoProtectedFiles,
 } from "../lib/protected.js";
 
 import type { Channel } from "./Channel.js";
@@ -295,6 +296,17 @@ export class Message {
    */
   get encrypted(): EncryptedPayload | undefined {
     return this.#collection.getUnderlyingObject(this.id).encrypted;
+  }
+
+  /**
+   * Ids of the ciphertext blobs of this Protected-channel row's files (S3);
+   * empty when there are none. Server-sent: native checks the files inside
+   * the envelope against it, and the decrypt result alone says which files
+   * there are and whether they are usable.
+   * A copy, so it can be handed to native as it is.
+   */
+  get blobIds(): string[] {
+    return [...(this.#collection.getUnderlyingObject(this.id).blobIds ?? [])];
   }
 
   /**
@@ -907,6 +919,7 @@ export class Message {
     // Edits are not supported in a Protected channel (S1): a PATCH would
     // carry the new text in plaintext
     if (this.#isProtectedRow) throw new ProtectedChannelEditRefused();
+    assertNoProtectedFiles(data);
     this.#guardPlainWrite("edit", this.channel);
     return await this.#collection.client.api.patch(
       `/channels/${this.channelId as ""}/messages/${this.id as ""}`,
