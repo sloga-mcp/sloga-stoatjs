@@ -168,6 +168,27 @@ export type E2EEDataMessageSend = DataMessageSend & {
 };
 
 /**
+ * The data of a protected send, as handed to `handleProtectedSend`.
+ * `protectedFiles` are native local ids of files already encrypted for this
+ * channel, in envelope order; refs, keys and digests stay in native.
+ */
+export type ProtectedSendData = Pick<
+  DataMessageSend,
+  "content" | "replies" | "flags"
+> & {
+  protectedFiles?: string[];
+};
+
+/**
+ * What `Channel.sendMessage` takes. `protectedFiles` is for protected
+ * channels only: any other channel throws `ProtectedFieldRefusedClient`
+ * before any request.
+ */
+export type ChannelSendData = E2EEDataMessageSend & {
+  protectedFiles?: string[];
+};
+
+/**
  * A file staged on a draft, as handed to `prepareDraftAttachments`.
  */
 export type E2EEDraftFile = {
@@ -289,13 +310,14 @@ export interface E2EEAdapter {
    * called by `Channel.sendMessage` for every send to a protected or pinned
    * text channel. Encrypts natively and delivers, or THROWS. Never resolves
    * `null` and never falls back to plaintext. The SDK has already refused
-   * attachments, stickers, embeds, masquerade and interactions; the
-   * adapter, not the SDK, owns `Idempotency-Key` handling (`idempotencyKey`
-   * is the Draft/outbox key).
+   * attachments, stickers, embeds, masquerade and interactions, and passes
+   * `protectedFiles` (S3) as given; the adapter checks it. The adapter, not
+   * the SDK, owns `Idempotency-Key` handling (`idempotencyKey` is the
+   * Draft/outbox key).
    */
   handleProtectedSend?(
     channel: Channel,
-    data: E2EEDataMessageSend,
+    data: ProtectedSendData,
     idempotencyKey: string,
   ): Promise<Message>;
 
@@ -335,6 +357,7 @@ export {
 export type {
   DataProtectedSend,
   EncryptedPayload,
+  ProtectedRefusedField,
   ProtectedRefusedSendField,
   ProtectedStrippedField,
 } from "../lib/protected.js";
