@@ -27,6 +27,50 @@ export type UserConnection = {
 };
 
 /**
+ * Details of a temporary guest account. Set by the server and public.
+ * A user without this is not a guest.
+ */
+export type GuestInfo = {
+  /** When the guest account expires. Missing if the server sent no usable date. */
+  expiresAt?: Date;
+  /** The one server the guest was invited to. Missing if the server sent none. */
+  serverId?: string;
+};
+
+/**
+ * Read the `guest` field of a user object.
+ *
+ * Only an absent field, null or false means the user is not a guest and
+ * gives undefined. Any other value means the user is a guest and gives an
+ * object. Details are filled in only when they are valid: a bad date or an
+ * empty server ID is left out, and a value that is not an object (true, a
+ * string, a number) gives an empty object. A guest must never be mistaken
+ * for a full account because of a malformed field.
+ * @param raw Value of the `guest` field as received
+ * @returns Guest details, or undefined for a user who is not a guest
+ */
+export function parseGuestInfo(raw: unknown): GuestInfo | undefined {
+  if (raw === undefined || raw === null || raw === false) return undefined;
+
+  const info: GuestInfo = {};
+  if (typeof raw !== "object") return info;
+
+  const { expires_at, server } = raw as {
+    expires_at?: unknown;
+    server?: unknown;
+  };
+
+  if (typeof expires_at === "string") {
+    const expiresAt = new Date(expires_at);
+    if (!Number.isNaN(expiresAt.getTime())) info.expiresAt = expiresAt;
+  }
+
+  if (typeof server === "string" && server.length > 0) info.serverId = server;
+
+  return info;
+}
+
+/**
  * `e2ee_enabled` is newer than the published stoat-api types. It is a UI /
  * discovery hint ONLY (invariant 2) — actual E2EE capability always derives
  * from a fetched, signature-verified key bundle, never from this flag.
@@ -43,6 +87,9 @@ export type UserConnection = {
  * `e2ee_only` (the account only accepts encrypted direct messages and
  * groups) is public and newer than the published types. Full objects omit
  * it when false; an update that changes it carries an explicit boolean.
+ * `guest` (present only on a temporary guest account: when it expires and
+ * the one server it belongs to) is set by the server, public and newer than
+ * the published types. Absent = not a guest.
  */
 type APIUserExt = APIUser & {
   e2ee_enabled?: boolean;
@@ -56,6 +103,7 @@ type APIUserExt = APIUser & {
   perks?: number;
   custom_badge?: { image: APIFile; label: string };
   cipher?: UserCipher;
+  guest?: { expires_at?: string; server?: string } | null;
 };
 
 /** Who may fetch the user's profile page */
@@ -91,6 +139,8 @@ export type HydratedUser = {
   perks: number;
   customBadge?: { image: File; label: string };
   cipher?: UserCipher;
+  /** Set only for a temporary guest account. Absent = not a guest. */
+  guestInfo?: GuestInfo;
 };
 
 export const userHydration: Hydrate<APIUserExt, HydratedUser> = {
@@ -103,6 +153,7 @@ export const userHydration: Hydrate<APIUserExt, HydratedUser> = {
     profile_visibility: "profileVisibility",
     name_style: "nameStyle",
     custom_badge: "customBadge",
+    guest: "guestInfo",
   },
   functions: {
     id: (user) => user._id,
@@ -151,6 +202,10 @@ export const userHydration: Hydrate<APIUserExt, HydratedUser> = {
     // Only runs when the key is present, so a partial update without it
     // keeps the known value; a lost membership arrives as clear "Cipher"
     cipher: (user) => user.cipher,
+    // Only runs when the key is present, so a partial update without it
+    // keeps the known value. Anything but null or false counts as a
+    // guest, see parseGuestInfo
+    guestInfo: (user) => parseGuestInfo(user.guest),
   },
   initialHydration: () => ({
     relationship: "None",
@@ -161,6 +216,8 @@ export const userHydration: Hydrate<APIUserExt, HydratedUser> = {
     // Skipped by the server when 0 and normally only sent for the session
     // user
     perks: 0,
+    // No guestInfo entry: like the other optional fields, a user object
+    // without `guest` hydrates without the key, which means not a guest
   }),
 };
 

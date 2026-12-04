@@ -129,6 +129,24 @@ export const ALLOW_IN_TIMEOUT =
   Permission.ViewChannel + Permission.ReadMessageHistory;
 
 /**
+ * Everything a temporary guest may ever hold in a server channel.
+ * The calculator restricts a guest to this as its last step, so no role
+ * or channel override can give a guest more. No video, no files, no
+ * embeds, no invites, no mass mentions, no moderation.
+ *
+ * Mirrors the server's GUEST_MASK in
+ * crates/core/permissions/src/models/channel.rs. Keep the two in step.
+ */
+export const GUEST_MASK =
+  Permission.ViewChannel +
+  Permission.ReadMessageHistory +
+  Permission.Connect +
+  Permission.Speak +
+  Permission.Listen +
+  Permission.SendMessage +
+  Permission.React;
+
+/**
  * Default permissions if we can only view
  */
 export const DEFAULT_PERMISSION_VIEW_ONLY =
