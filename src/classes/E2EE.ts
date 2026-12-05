@@ -44,6 +44,13 @@ export type E2EEEnvelope = {
    * only; absent = none). Passed through as received: native decides.
    */
   removed_reasons?: E2EERemovedReason[];
+  /**
+   * The sender posted this envelope to the control route (a receipt or a
+   * delete), so the server sent no push for it. Unauthenticated routing
+   * metadata set by the server path: never decide anything about the
+   * envelope from it. Absent on every other envelope.
+   */
+  control?: boolean;
 };
 
 /**
@@ -255,6 +262,21 @@ export interface E2EEAdapter {
    * server controls and could forge to fake a lock or mislabel a report.
    */
   isEncryptedMessage(id: string): boolean;
+
+  /**
+   * Whether a direct message is a plain conversation on this device, for
+   * message status. Only an exact `true` lets the client report delivered
+   * and opened for it on the plain routes; a missing method, `undefined`
+   * (not known yet) or `false` sends nothing. Without an adapter every
+   * direct message counts as plain.
+   *
+   * Answer `true` only for a conversation none of whose ids can be an
+   * envelope id: the conversation-order seed puts envelope ids into
+   * `lastMessageId` that `isEncryptedMessage` does not vouch for yet, and
+   * the plain routes must never be sent one.
+   * @param channelId Direct message channel id
+   */
+  isPlainConversation?(channelId: string): boolean | undefined;
 
   /**
    * Fail-closed gate at the shared upload/send chokepoint (slice 3.5) —

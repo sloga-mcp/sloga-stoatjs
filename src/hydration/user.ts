@@ -43,6 +43,9 @@ export type UserConnection = {
  * `e2ee_only` (the account only accepts encrypted direct messages and
  * groups) is public and newer than the published types. Full objects omit
  * it when false; an update that changes it carries an explicit boolean.
+ * `privacy` (the session user's privacy settings) is newer than the
+ * published types and only ever present on the session user's own object;
+ * absent means every setting at its default.
  */
 type APIUserExt = APIUser & {
   e2ee_enabled?: boolean;
@@ -56,6 +59,18 @@ type APIUserExt = APIUser & {
   perks?: number;
   custom_badge?: { image: APIFile; label: string };
   cipher?: UserCipher;
+  privacy?: UserPrivacy | null;
+};
+
+/**
+ * The session user's privacy settings, as the server sends them
+ */
+export type UserPrivacy = {
+  /**
+   * Whether message status (delivered / opened marks in 1:1 direct
+   * messages) is on. Mutual: marks show only while both people have it on.
+   */
+  message_status?: boolean;
 };
 
 /** Who may fetch the user's profile page */
@@ -76,6 +91,7 @@ export type HydratedUser = {
   e2eeEnabled: boolean;
   e2eeOnly: boolean;
   profileVisibility: ProfileVisibility;
+  messageStatusSetting: boolean;
 
   badges: UserBadges;
   flags: UserFlags;
@@ -103,6 +119,7 @@ export const userHydration: Hydrate<APIUserExt, HydratedUser> = {
     profile_visibility: "profileVisibility",
     name_style: "nameStyle",
     custom_badge: "customBadge",
+    privacy: "messageStatusSetting",
   },
   functions: {
     id: (user) => user._id,
@@ -126,6 +143,9 @@ export const userHydration: Hydrate<APIUserExt, HydratedUser> = {
     e2eeOnly: (user) => user.e2ee_only === true,
     // Only ever serialized on the session user's own object
     profileVisibility: (user) => user.profile_visibility ?? "Everyone",
+    // Only ever serialized on the session user's own object; missing (no
+    // stored settings) means on, so only an explicit false turns it off
+    messageStatusSetting: (user) => user.privacy?.message_status !== false,
 
     badges: (user) => user.badges!,
     flags: (user) => user.flags!,
@@ -157,6 +177,7 @@ export const userHydration: Hydrate<APIUserExt, HydratedUser> = {
     e2eeEnabled: false,
     e2eeOnly: false,
     profileVisibility: "Everyone",
+    messageStatusSetting: true,
     connections: [],
     // Skipped by the server when 0 and normally only sent for the session
     // user

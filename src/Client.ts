@@ -66,6 +66,13 @@ import type { HydratedServer } from "./hydration/server.js";
 import type { HydratedServerMember } from "./hydration/serverMember.js";
 import type { HydratedUser } from "./hydration/user.js";
 import type { PlainWriteKind } from "./lib/encryptedOnly.js";
+import {
+  type DirectMessageStatus,
+  READY_DELIVERED_LIMIT,
+  READY_DELIVERED_STAGGER_MS,
+  isStatusPointer,
+  mergeDirectMessageStatus,
+} from "./lib/messageStatus.js";
 import { stripProtectedFlags } from "./lib/protected.js";
 import {
   type PreProtectReveal,
@@ -138,6 +145,12 @@ export type ClientConfiguration = RevoltConfig & {
      * predate it
      */
     ios_call_e2ee?: boolean;
+
+    /**
+     * Message status (delivered / opened marks in 1:1 direct messages) is
+     * on; absent on servers that predate it
+     */
+    message_status?: boolean;
 
     livekit: RevoltConfig["features"]["livekit"] & {
       /**
@@ -875,6 +888,23 @@ export class Client extends AsyncEventEmitter<Events> {
    */
   readonly protTanks = new ReactiveMap<string, ProtTankSummary>();
 
+  /**
+   * Message status of 1:1 direct messages by channel id: whether it is on
+   * between the two people and how far the OTHER person's apps received and
+   * opened the channel. Filled by `ChannelStatus` events and
+   * {@link Channel.fetchStatus}, written only through
+   * {@link Client.setChannelStatus}. No entry = not known. Reactive (Solid);
+   * not persisted.
+   */
+  readonly channelStatus = new ReactiveMap<string, DirectMessageStatus>();
+  /** See {@link Client.channelStatusChanges} */
+  readonly #channelStatusChanges = new Map<string, number>();
+  /** Server `last_message_id` of each direct message in the last Ready */
+  readonly #readyDirectMessages = new Map<string, string>();
+  /** Message status turned off for this session (see disableMessageStatus) */
+  readonly #messageStatusOff: Accessor<boolean>;
+  readonly #setMessageStatusOff: Setter<boolean>;
+
   readonly ready: Accessor<boolean>;
   #setReady: Setter<boolean>;
 
@@ -942,6 +972,10 @@ export class Client extends AsyncEventEmitter<Events> {
     this.#setConfigured = setConfigured;
 
     this.#fetchConfiguration();
+
+    const [messageStatusOff, setMessageStatusOff] = createSignal(false);
+    this.#messageStatusOff = messageStatusOff;
+    this.#setMessageStatusOff = setMessageStatusOff;
 
     const [ready, setReady] = createSignal(false);
     this.ready = ready;
@@ -1043,6 +1077,189 @@ export class Client extends AsyncEventEmitter<Events> {
     }
 
     this.protTanks.set(channelId, tank);
+  }
+
+  /**
+   * Whether the server offers message status (`features.message_status`).
+   * While it does not, nothing about message status is sent. Reactive
+   * (Solid) through {@link Client.configured}.
+   */
+  messageStatusSupported(): boolean {
+    return (
+      !this.#messageStatusOff() &&
+      this.configured() &&
+      this.configuration?.features.message_status === true
+    );
+  }
+
+  /**
+   * Turn message status off for the rest of this client's life: the server
+   * answered `FeatureDisabled` for it, or the client is being dropped. From
+   * then on {@link Client.messageStatusSupported} is false, and every stored
+   * status is forgotten (counted, so no read in flight brings one back).
+   * @internal
+   */
+  disableMessageStatus(): void {
+    this.#setMessageStatusOff(true);
+    for (const channelId of untrack(() => [...this.channelStatus.keys()])) {
+      this.clearChannelStatus(channelId);
+    }
+  }
+
+  /**
+   * Stop everything about message status on this client for good: turn it
+   * off (see {@link Client.disableMessageStatus}), forget the last Ready's
+   * direct messages, and drop every delivered report still waiting, its
+   * retries and the Ready pass's staggered reports (which wait in the same
+   * per-channel windows). Call it when the app drops this client, whether or
+   * not it calls {@link Client.logout} (which calls this too).
+   */
+  stopMessageStatus(): void {
+    this.disableMessageStatus();
+    this.#readyDirectMessages.clear();
+    for (const channel of this.channels.values()) {
+      channel.cancelStatusReports();
+    }
+  }
+
+  /**
+   * Take in a Ready's channels for message status:
+   * - Remember each direct message's server `last_message_id` for
+   *   {@link Client.reportUnreadDelivered}. Never the cached
+   *   `lastMessageId`: the E2EE layer seeds that with envelope ids.
+   * - Mark every stored status stale: count it as changed, so a status read
+   *   from before the reconnect is dropped and a later one wins, and forget
+   *   a stored `enabled: false`, so an "off" that may have changed while
+   *   away does not hold back the delivered reports.
+   * @internal
+   * @param channels The Ready's channel objects
+   */
+  noteReadyChannels(channels: readonly unknown[]): void {
+    this.#readyDirectMessages.clear();
+    for (const wire of channels) {
+      const { _id, channel_type, last_message_id } = wire as {
+        _id?: unknown;
+        channel_type?: unknown;
+        last_message_id?: unknown;
+      };
+      if (
+        typeof _id === "string" &&
+        channel_type === "DirectMessage" &&
+        isStatusPointer(last_message_id)
+      ) {
+        this.#readyDirectMessages.set(_id, last_message_id);
+      }
+    }
+
+    const stored = untrack(() => [...this.channelStatus.entries()]);
+    for (const [channelId, status] of stored) {
+      if (status.enabled === false) {
+        this.clearChannelStatus(channelId);
+      } else {
+        this.#countChannelStatusChange(channelId);
+      }
+    }
+  }
+
+  /**
+   * Report delivered for the direct messages left unread since the last
+   * Ready: the {@link READY_DELIVERED_LIMIT} with the newest server
+   * `last_message_id` (from that Ready's own channel objects), each with its
+   * own window, spread {@link READY_DELIVERED_STAGGER_MS} apart. Every gate
+   * of {@link Channel.noteDelivered} applies, so a direct message the E2EE
+   * adapter does not call plain yet is skipped; call this again once it
+   * does (it runs once per Ready on its own, before the adapter is ready on
+   * a native cold start). Calling it again is safe: reports only move
+   * forward. Needs `syncUnreads` (the read pointers decide what is unread).
+   */
+  reportUnreadDelivered(): void {
+    untrack(() => {
+      if (!this.options.syncUnreads || !this.messageStatusSupported()) return;
+
+      const unread: { last: string; channel: Channel }[] = [];
+      for (const [channelId, last] of this.#readyDirectMessages) {
+        const read = this.channelUnreads.get(channelId)?.lastMessageId;
+        if (read && read >= last) continue;
+
+        const channel = this.channels.get(channelId);
+        if (channel?.canReportStatus()) unread.push({ last, channel });
+      }
+
+      // The newest few only, spread out (see READY_DELIVERED_LIMIT)
+      unread
+        .sort((a, b) => (a.last < b.last ? 1 : a.last > b.last ? -1 : 0))
+        .slice(0, READY_DELIVERED_LIMIT)
+        .forEach(({ last, channel }, index) =>
+          channel.noteDelivered(
+            last,
+            1500 + index * READY_DELIVERED_STAGGER_MS,
+          ),
+        );
+    });
+  }
+
+  /**
+   * How many times a channel's status was changed by an event or a clear.
+   * {@link Channel.fetchStatus} drops a reply when this moved while the
+   * request ran: what changed it is newer than the reply.
+   * @internal
+   * @param channelId Channel id
+   */
+  channelStatusChanges(channelId: string): number {
+    return this.#channelStatusChanges.get(channelId) ?? 0;
+  }
+
+  /**
+   * Apply a `ChannelStatus` event: counted as a change (see
+   * {@link Client.channelStatusChanges}), then merged like
+   * {@link Client.setChannelStatus}.
+   * @internal
+   * @param channelId Channel id
+   * @param status Status from the event
+   */
+  applyChannelStatusEvent(
+    channelId: string,
+    status: DirectMessageStatus,
+  ): void {
+    this.#countChannelStatusChange(channelId);
+    this.setChannelStatus(channelId, status);
+  }
+
+  /**
+   * Forget a channel's status (not known any more), counted as a change.
+   * Used when a block between the two people starts or ends: the server
+   * sends no status event for that.
+   * @internal
+   * @param channelId Channel id
+   */
+  clearChannelStatus(channelId: string): void {
+    this.#countChannelStatusChange(channelId);
+    this.channelStatus.delete(channelId);
+  }
+
+  #countChannelStatusChange(channelId: string): void {
+    this.#channelStatusChanges.set(
+      channelId,
+      this.channelStatusChanges(channelId) + 1,
+    );
+  }
+
+  /**
+   * Store a direct message's status in {@link Client.channelStatus}. Used by
+   * `ChannelStatus` events and {@link Channel.fetchStatus}.
+   *
+   * Events and reads can arrive out of order, so while the stored status is
+   * on, each pointer only moves forward (by ULID order). `enabled: false`
+   * clears both pointers, and a status turned on again starts from what it
+   * carries. A pointer that is not shaped like a message id is dropped.
+   * @param channelId Channel id
+   * @param status Status to merge in
+   */
+  setChannelStatus(channelId: string, status: DirectMessageStatus): void {
+    // Untracked: a caller in an effect must not subscribe to the key it writes
+    const stored = untrack(() => this.channelStatus.get(channelId));
+    const next = mergeDirectMessageStatus(stored, status);
+    if (next) this.channelStatus.set(channelId, next);
   }
 
   /**
@@ -1754,6 +1971,10 @@ export class Client extends AsyncEventEmitter<Events> {
    * This function prepares the client for disposal by removing all event listeners and killing the events socket.
    */
   async logout(): Promise<void> {
+    // Nothing about message status goes out with a session being ended,
+    // whether or not the logout request succeeds
+    this.stopMessageStatus();
+
     await this.api.post("/auth/session/logout");
     this.events.removeAllListeners();
     this.removeAllListeners();

@@ -550,6 +550,21 @@ type ServerMessage =
       call_id: string;
       user_id: string;
     }
+  | {
+      /**
+       * Message status in a 1:1 direct message (private topic). `user` is
+       * whose pointers these are: always the other person. Sent when one of
+       * their pointers moved while status is on (both pointers, as stored),
+       * and with no pointers when a settings change turned status on or off
+       * between the two.
+       */
+      type: "ChannelStatus";
+      channel: string;
+      user: string;
+      enabled: boolean;
+      delivered_to?: string;
+      opened_to?: string;
+    }
   | E2EEServerEvent;
 
 /**
@@ -872,6 +887,21 @@ export async function handleEvent(
                   only,
                 );
               }
+
+              // The session user's own privacy settings, the same way; an
+              // absent setting means on
+              if (user.relationship === "User") {
+                const status =
+                  (user as { privacy?: { message_status?: unknown } | null })
+                    .privacy?.message_status !== false;
+                if (u.messageStatusSetting !== status) {
+                  client.users.updateUnderlyingObject(
+                    user._id,
+                    "messageStatusSetting",
+                    status,
+                  );
+                }
+              }
             }
 
             if (u.relationship === "User") {
@@ -944,8 +974,17 @@ export async function handleEvent(
         }
       });
 
+      // Message status: keep the server's last message ids from this Ready
+      // and mark stored statuses stale (see Client.noteReadyChannels)
+      client.noteReadyChannels(event.channels ?? []);
+
       if (client.options.syncUnreads) {
         await client.channelUnreads.sync();
+
+        // Message status: what arrived while this client was away was
+        // delivered now (muted direct messages too: the read pointers
+        // decide). The E2EE adapter calls this again once it is ready
+        client.reportUnreadDelivered();
       }
 
       setReady(true);
@@ -1061,6 +1100,13 @@ export async function handleEvent(
           );
         }
       });
+
+      // Message status: the other person's message reached this device.
+      // `noteDelivered` sends nothing outside a plain 1:1 direct message of
+      // this user, or while the feature or the setting is off
+      if (!protectedRow && event.author !== client.user?.id) {
+        client.channels.get(event.channel)?.noteDelivered(event._id);
+      }
 
       // Hand the stored (stripped) protected row to the adapter to decrypt
       if (protectedRow) {
@@ -1732,7 +1778,19 @@ export async function handleEvent(
           ...client.users.getUnderlyingObject(event.id),
         };
 
-        const changes = hydrate("user", event.data, client, false);
+        // Privacy settings are the session user's own: never taken from an
+        // update of anyone else
+        const data = { ...event.data } as typeof event.data & {
+          privacy?: unknown;
+        };
+        if (event.id !== client.user?.id) delete data.privacy;
+
+        const changes = hydrate(
+          "user",
+          data as typeof event.data,
+          client,
+          false,
+        );
 
         if (event.clear) {
           for (const remove of event.clear) {
@@ -1790,6 +1848,10 @@ export async function handleEvent(
       break;
     }
     case "UserRelationship": {
+      const previousRelationship = client.users.has(event.user._id)
+        ? client.users.getUnderlyingObject(event.user._id).relationship
+        : undefined;
+
       if (
         client.users.has(event.user._id) &&
         !client.users.isPartial(event.user._id)
@@ -1816,6 +1878,25 @@ export async function handleEvent(
         // users we haven't cached (e.g. a friend request from a stranger)
         // show up without a reload.
         client.users.getOrCreate(event.user._id, event.user);
+      }
+
+      // A block starting or ending changes whether message status is on in
+      // a direct message with this user, and the server sends no status
+      // event for it: what is stored is no longer known
+      if (
+        [previousRelationship, event.status, event.user.relationship].some(
+          (status) => status === "Blocked" || status === "BlockedOther",
+        )
+      ) {
+        for (const channel of client.channels.values()) {
+          if (
+            channel.type === "DirectMessage" &&
+            channel.recipientIds.has(event.user._id) &&
+            event.user._id !== client.user?.id
+          ) {
+            client.clearChannelStatus(channel.id);
+          }
+        }
       }
       break;
     }
@@ -2478,6 +2559,39 @@ export async function handleEvent(
         }
         client.emit("calendarEventRsvp", instance, event.rsvp);
       }
+      break;
+    }
+    case "ChannelStatus": {
+      // Only the other person's pointers in a cached 1:1 direct message of
+      // this user are kept: never this user's own, never a third party's,
+      // never another kind of channel
+      const self = client.user?.id;
+      if (
+        !self ||
+        typeof event.user !== "string" ||
+        event.user === self ||
+        typeof event.enabled !== "boolean" ||
+        !client.channels.has(event.channel)
+      ) {
+        break;
+      }
+
+      const channel = client.channels.getUnderlyingObject(event.channel);
+      if (
+        channel.channelType !== "DirectMessage" ||
+        !channel.recipientIds.has(self) ||
+        !channel.recipientIds.has(event.user)
+      ) {
+        break;
+      }
+
+      // Pointers only move forward; `enabled: false` clears them. Counted,
+      // so a status read already in flight cannot undo it
+      client.applyChannelStatusEvent(event.channel, {
+        enabled: event.enabled,
+        deliveredTo: event.delivered_to,
+        openedTo: event.opened_to,
+      });
       break;
     }
     case "E2EEMessage":

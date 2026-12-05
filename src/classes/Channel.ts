@@ -1,4 +1,4 @@
-import { batch } from "solid-js";
+import { batch, untrack } from "solid-js";
 
 import { ReactiveMap } from "@solid-primitives/map";
 import { ReactiveSet } from "@solid-primitives/set";
@@ -25,6 +25,11 @@ import {
   isPlausibleMessageUlid,
 } from "../lib/encryptedMessage.js";
 import type { PlainWriteKind } from "../lib/encryptedOnly.js";
+import {
+  ENVELOPE_ID_LIMIT,
+  isMessageStatusDisabledError,
+  isStatusPointer,
+} from "../lib/messageStatus.js";
 import {
   ProtectedChannelUnavailable,
   assertNoProtectedFiles,
@@ -92,6 +97,15 @@ export type VoiceTokenResponse = {
   token: string;
   /** Url of the LiveKit server to connect to */
   url: string;
+};
+
+/**
+ * `GET /channels/:id/status` as it arrives, before it is checked
+ */
+type ChannelStatusReply = {
+  enabled?: unknown;
+  delivered_to?: unknown;
+  opened_to?: unknown;
 };
 
 /**
@@ -1724,6 +1738,9 @@ export class Channel {
    * second and a half before a reload is not lost.
    */
   flushAck(): void {
+    // A delivered report waiting on its window goes with the acks
+    if (this.#deliveredTimeout !== undefined) this.#sendDelivered(true);
+
     const messageId = this.#ackPending;
     if (this.#ackTimeout === undefined || !messageId) return;
 
@@ -1763,6 +1780,9 @@ export class Channel {
     // Skip the next unread marking
     else if (skipNextMarking) {
       this.#manuallyMarked = true;
+      // A "mark as unread" also holds against noteOpened until a newer
+      // message arrives
+      this.#openedHold = this.lastMessageId;
     }
 
     const resolvedId =
@@ -1926,6 +1946,10 @@ export class Channel {
   ): boolean {
     if (!isPlausibleMessageUlid(messageId)) return false;
 
+    // An envelope id: never reported on the plain message status routes,
+    // whatever the adapter says about the conversation
+    this.#recordEnvelopeId(messageId);
+
     const client = this.#collection.client;
     const receiptId =
       options?.receiptId && isPlausibleMessageUlid(options.receiptId)
@@ -2005,6 +2029,361 @@ export class Channel {
     }
 
     return moved;
+  }
+
+  /** Delivered pointer waiting on its window, until it is sent */
+  #deliveredPending?: string;
+  #deliveredTimeout?: ReturnType<typeof setTimeout>;
+  /** Newest delivered pointer the server has been asked to store */
+  #deliveredRequested?: string;
+  /** Retry of a failed delivered request, waiting on its delay */
+  #deliveredRetry?: ReturnType<typeof setTimeout>;
+  /**
+   * Ids handed to {@link noteEncryptedMessage}: envelope ids, the only ids
+   * that reach `lastMessageId` without the server having sent them as a
+   * message. Bounded by {@link ENVELOPE_ID_LIMIT}.
+   */
+  readonly #envelopeIds = new Set<string>();
+
+  /**
+   * Remember an envelope id. Past the limit the LOWEST id goes, not the
+   * first added: `lastMessageId` only ever holds the highest, and history
+   * read back later adds older ids after newer ones.
+   */
+  #recordEnvelopeId(id: string): void {
+    this.#envelopeIds.add(id);
+    if (this.#envelopeIds.size <= ENVELOPE_ID_LIMIT) return;
+
+    let lowest: string | undefined;
+    for (const known of this.#envelopeIds) {
+      if (lowest === undefined || known < lowest) lowest = known;
+    }
+    this.#envelopeIds.delete(lowest!);
+  }
+  /**
+   * Newest message of the channel when the user last marked it unread;
+   * {@link noteOpened} acks nothing up to here
+   */
+  #openedHold?: string;
+
+  /**
+   * Whether this is a 1:1 direct message whose message status this client
+   * may read: the server offers the feature, this session is a user (not a
+   * bot) and one of the two recipients, and the channel is not protected.
+   */
+  #isStatusChannel(): boolean {
+    const client = this.#collection.client;
+    const self = client.user;
+    if (!self || self.bot || !client.messageStatusSupported()) return false;
+    if (this.type !== "DirectMessage") return false;
+
+    if (!this.recipientIds.has(self.id) || !this.#statusPeerId()) return false;
+
+    return !client.isProtectedChannel(this.id);
+  }
+
+  /** The other recipient of this direct message, if there is one */
+  #statusPeerId(): string | undefined {
+    const self = this.#collection.client.user?.id;
+    return [...this.recipientIds].find((id) => id !== self);
+  }
+
+  /**
+   * Whether this client may report delivered and opened in this direct
+   * message: it is one whose status this client may read, the session user
+   * has message status on, the conversation is plain (with an E2EE adapter,
+   * only when its `isPlainConversation` answers exactly `true`), status is
+   * not known to be off here, and the other person is not a bot and not
+   * blocked either way.
+   * @internal
+   */
+  canReportStatus(): boolean {
+    const client = this.#collection.client;
+    if (!this.#isStatusChannel()) return false;
+    if (client.user?.messageStatusSetting !== true) return false;
+    if (!this.#adapterSaysPlain()) return false;
+    if (client.channelStatus.get(this.id)?.enabled === false) return false;
+
+    const peer = client.users.get(this.#statusPeerId()!);
+    if (peer?.bot) return false;
+    return (
+      peer?.relationship !== "Blocked" && peer?.relationship !== "BlockedOther"
+    );
+  }
+
+  /**
+   * No adapter: plain. With one: only its exact `true`; a missing method,
+   * any other answer or a throw is not plain.
+   */
+  #adapterSaysPlain(): boolean {
+    const e2ee = this.#collection.client.e2ee;
+    if (!e2ee) return true;
+    try {
+      return e2ee.isPlainConversation?.(this.id) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Whether `messageId` may be reported delivered here now: see
+   * {@link canReportStatus}, and the id is shaped like a message id, is not
+   * an end-to-end encrypted row, and is not a cached message of the session
+   * user's own or of another channel. Checked when the report is made and
+   * again right before each request.
+   */
+  #mayReportDelivered(messageId: string): boolean {
+    if (!this.canReportStatus() || !isStatusPointer(messageId)) return false;
+
+    const client = this.#collection.client;
+    if (client.e2ee?.isEncryptedMessage(messageId) === true) return false;
+    if (this.#envelopeIds.has(messageId)) return false;
+
+    if (client.messages.has(messageId)) {
+      const row = client.messages.getUnderlyingObject(messageId);
+      if (row.channelId !== this.id || row.authorId === client.user?.id) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  /**
+   * Drop every delivered report still waiting on its window or a retry.
+   * Called for every channel by {@link Client.logout}.
+   * @internal
+   */
+  cancelStatusReports(): void {
+    clearTimeout(this.#deliveredTimeout);
+    clearTimeout(this.#deliveredRetry);
+    this.#deliveredTimeout = undefined;
+    this.#deliveredRetry = undefined;
+    this.#deliveredPending = undefined;
+  }
+
+  /**
+   * Fetch this direct message's message status into
+   * `client.channelStatus`: whether it is on between the two people and,
+   * while it is, how far the other person's apps received and opened it.
+   * Merged like a `ChannelStatus` event (pointers forward only).
+   *
+   * Does nothing, and sends nothing, unless the server offers message
+   * status and this is a 1:1 direct message of this user that is not
+   * protected. Rejects with the parsed API error body, or an `Error` for a
+   * reply that is not a status; the stored status is left as it was then.
+   * A `FeatureDisabled` answer for message status also turns it off for the
+   * rest of the session. A reply is dropped when a `ChannelStatus` event or
+   * a clear changed this channel's status while the request ran: that
+   * change is newer than the reply.
+   * @requires `DirectMessage`
+   */
+  async fetchStatus(): Promise<void> {
+    if (!untrack(() => this.#isStatusChannel())) return;
+
+    const client = this.#collection.client;
+
+    // With the session user's own setting off the answer is off: nothing
+    // to ask the server (counted, so a read already in flight is dropped)
+    if (client.user?.messageStatusSetting !== true) {
+      client.applyChannelStatusEvent(this.id, { enabled: false });
+      return;
+    }
+
+    const changes = client.channelStatusChanges(this.id);
+
+    let reply: ChannelStatusReply | null;
+    try {
+      // `apiReq`, not the typed client: the route is newer than stoat-api
+      reply = (await this.#collection.apiReq(
+        "GET",
+        `/channels/${this.id}/status`,
+      )) as ChannelStatusReply | null;
+    } catch (error) {
+      if (isMessageStatusDisabledError(error)) client.disableMessageStatus();
+      throw error;
+    }
+
+    if (typeof reply?.enabled !== "boolean") {
+      throw new Error("Unexpected reply from /channels/:id/status");
+    }
+
+    if (client.channelStatusChanges(this.id) !== changes) return;
+    // Turned off (or stopped) while it ran: nothing is stored any more
+    if (!untrack(() => client.messageStatusSupported())) return;
+
+    client.setChannelStatus(this.id, {
+      enabled: reply.enabled,
+      deliveredTo: isStatusPointer(reply.delivered_to)
+        ? reply.delivered_to
+        : undefined,
+      openedTo: isStatusPointer(reply.opened_to) ? reply.opened_to : undefined,
+    });
+  }
+
+  /**
+   * Report that this device received the other person's messages in this
+   * direct message up to `messageId`, for their delivered marks.
+   *
+   * Reports wait 1.5 s from the FIRST one (later reports do not push the
+   * window back), and every report made in that window is merged into one
+   * request for the newest id; a waiting report is also sent by
+   * {@link flushAck}. Never reports an id at or before one already reported.
+   *
+   * Sends nothing unless {@link canReportStatus} holds and the message is
+   * not an end-to-end encrypted row or a cached message of the session
+   * user's own; all of it is checked again right before the request. The
+   * server bounds the id and stores nothing while status is off between the
+   * two. A failed request is retried twice (after 2 s, then 4 s) unless the
+   * server refused it (4xx) or a newer report went out; `FeatureDisabled`
+   * turns message status off for the session.
+   * @param messageId Id of the newest message received
+   * @param delayMs How long the window waits (internal: the Ready pass
+   * staggers its reports)
+   * @requires `DirectMessage`
+   */
+  noteDelivered(messageId: string, delayMs = 1500): void {
+    untrack(() => {
+      if (!this.#mayReportDelivered(messageId)) return;
+
+      // Forward only, against what waits and what was already sent
+      for (const known of [this.#deliveredPending, this.#deliveredRequested]) {
+        if (known !== undefined && messageId <= known) return;
+      }
+
+      this.#deliveredPending = messageId;
+      if (this.#deliveredTimeout === undefined) {
+        this.#deliveredTimeout = setTimeout(
+          () => this.#sendDelivered(false),
+          delayMs,
+        );
+      }
+    });
+  }
+
+  /**
+   * Send the waiting delivered report
+   * @param keepalive Send in a way that survives the page going away
+   */
+  #sendDelivered(keepalive: boolean): void {
+    clearTimeout(this.#deliveredTimeout);
+    this.#deliveredTimeout = undefined;
+    const messageId = this.#deliveredPending;
+    this.#deliveredPending = undefined;
+
+    if (messageId) {
+      void this.#putDelivered(
+        messageId,
+        this.#deliveredRequested,
+        0,
+        keepalive,
+      );
+    }
+  }
+
+  /**
+   * Send one delivered request, retrying a failed attempt twice
+   * @param messageId Id to report
+   * @param previous What was reported before, restored when this one fails
+   * @param attempt Zero-based attempt counter
+   * @param keepalive Send in a way that survives the page going away
+   */
+  async #putDelivered(
+    messageId: string,
+    previous: string | undefined,
+    attempt: number,
+    keepalive: boolean,
+  ): Promise<void> {
+    // A retry has fired, so its handle is spent. A first attempt keeps the
+    // handle of an older report's retry still waiting, so a logout can
+    // still clear it (that retry skips itself below anyway)
+    if (attempt > 0) this.#deliveredRetry = undefined;
+
+    // A retry is skipped once a newer report went out
+    if (attempt > 0 && this.#deliveredRequested !== messageId) return;
+
+    // The feature, the setting, the conversation or the row may have changed
+    // while the report waited
+    if (!untrack(() => this.#mayReportDelivered(messageId))) {
+      if (this.#deliveredRequested === messageId) {
+        this.#deliveredRequested = previous;
+      }
+      return;
+    }
+
+    const client = this.#collection.client;
+    this.#deliveredRequested = messageId;
+
+    let retry = true;
+    try {
+      // Raw fetch: the route is newer than stoat-api
+      const url = `${client.options.baseURL}/channels/${this.id}/delivered/${messageId}`;
+      const response = await fetch(url, {
+        method: "PUT",
+        headers: client.api.auth,
+        keepalive,
+      });
+      if (response.ok) return;
+
+      // The server refused it: sending it again changes nothing
+      retry = response.status >= 500;
+      const body = await response.json().catch(() => undefined);
+      if (isMessageStatusDisabledError(body)) client.disableMessageStatus();
+    } catch {
+      // Network failure: retried below
+    }
+
+    if (this.#deliveredRequested !== messageId) return;
+
+    if (retry && attempt < 2) {
+      clearTimeout(this.#deliveredRetry);
+      this.#deliveredRetry = setTimeout(
+        () => void this.#putDelivered(messageId, previous, attempt + 1, false),
+        2000 * (attempt + 1),
+      );
+      return;
+    }
+
+    // Let a later report of the same id go out again
+    this.#deliveredRequested = previous;
+    console.warn(`[stoat.js] delivered for ${this.id} failed`);
+  }
+
+  /**
+   * The session user has this direct message open (shown, scrolled to the
+   * end, window focused and visible, app not locked): ack its newest
+   * message, which also moves their opened pointer for the other person's
+   * opened marks. Unlike the ordinary read path it runs for a muted direct
+   * message as well.
+   *
+   * Does nothing, and sends nothing, unless {@link canReportStatus} holds
+   * (so never with an E2EE adapter that does not answer exactly `true` to
+   * `isPlainConversation`: the newest id may then be an envelope id), the
+   * newest message is not an end-to-end encrypted row and is past the read
+   * pointer, and the channel has not been marked unread since that message
+   * arrived. The ack goes through {@link ack}, debounce included.
+   * @requires `DirectMessage`
+   */
+  noteOpened(): void {
+    untrack(() => {
+      if (!this.canReportStatus()) return;
+
+      const last = this.lastMessageId;
+      if (!last || !isStatusPointer(last)) return;
+
+      const client = this.#collection.client;
+      if (client.e2ee?.isEncryptedMessage(last) === true) return;
+      // A seeded envelope id, even with an adapter that calls this plain
+      if (this.#envelopeIds.has(last)) return;
+
+      // "Mark as unread" holds until a newer message arrives
+      if (this.#openedHold !== undefined && last <= this.#openedHold) return;
+
+      const pointer = client.channelUnreads.get(this.id)?.lastMessageId;
+      if (pointer && pointer >= last) return;
+
+      void this.ack(last);
+    });
   }
 
   /**

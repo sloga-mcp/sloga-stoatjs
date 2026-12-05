@@ -54,6 +54,11 @@ export type DataEditUserExt = Omit<DataEditUser, "remove"> & {
    * holds the perk for can be set.
    */
   name_style?: NameStyle;
+  /**
+   * Privacy settings, merged with the stored ones (a field left out keeps
+   * its stored value). Session user only.
+   */
+  privacy?: { message_status?: boolean };
   /** Fields to remove; Connections (unlink instead) and CustomBadge are not removable here */
   remove?: (
     | FieldsUser

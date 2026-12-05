@@ -163,6 +163,23 @@ export class User {
   }
 
   /**
+   * Whether this account has message status (delivered / opened marks in
+   * 1:1 direct messages) turned on in its privacy settings. On unless the
+   * server sent an explicit false.
+   *
+   * Only meaningful for the session user: the server sends privacy
+   * settings on the session user's own object alone, so it reads true for
+   * everyone else. Whether marks show in a given DM is the combined answer
+   * in `client.channelStatus`, not this.
+   */
+  get messageStatusSetting(): boolean {
+    return (
+      this.#collection.getUnderlyingObject(this.id).messageStatusSetting !==
+      false
+    );
+  }
+
+  /**
    * Pronouns, if the user set any
    */
   get pronouns(): string | undefined {
