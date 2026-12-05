@@ -19,6 +19,10 @@ export { ServerFlags } from "./hydration/server.js";
 export { UserBadges, UserFlags } from "./hydration/user.js";
 export type { HydratedUser } from "./hydration/user.js";
 export * from "./lib/encryptedOnly.js";
+export type {
+  DataMessageSendWithEphemeral,
+  MessageEphemeralSend,
+} from "./lib/ephemeral.js";
 export * from "./lib/mfaMethods.js";
 export * from "./lib/protectedHistory.js";
 export * from "./lib/regex.js";

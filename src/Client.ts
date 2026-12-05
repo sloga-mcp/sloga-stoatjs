@@ -139,6 +139,13 @@ export type ClientConfiguration = RevoltConfig & {
      */
     ios_call_e2ee?: boolean;
 
+    /**
+     * Whether the server takes and enforces a disappearing timer
+     * (`ephemeral`) on 1:1 direct messages; absent on servers that predate
+     * it. Read through `Client.ephemeralDmSupported`
+     */
+    ephemeral_dm?: boolean;
+
     livekit: RevoltConfig["features"]["livekit"] & {
       /**
        * How long a call rings, in seconds, on every device; absent on
@@ -1385,6 +1392,17 @@ export class Client extends AsyncEventEmitter<Events> {
       this.configuration = await this.api.get("/");
       this.#setConfigured(true);
     }
+  }
+
+  /**
+   * Whether the server takes and enforces a disappearing timer on 1:1
+   * direct messages (`features.ephemeral_dm`). Only `true` counts: an older
+   * server, a missing configuration or any other value is `false`, so the
+   * timer is never offered where nothing would delete the message.
+   * @returns Whether `ephemeral` may be sent on a direct message
+   */
+  ephemeralDmSupported(): boolean {
+    return this.configuration?.features?.ephemeral_dm === true;
   }
 
   /**
