@@ -113,6 +113,24 @@ type ChannelStatusReply = {
 };
 
 /**
+ * The two message status reports, each the last path segment of its route:
+ * `PUT /channels/:c/delivered/:m` and `PUT /channels/:c/opened/:m`
+ */
+type StatusReportKind = "delivered" | "opened";
+
+/** One status report's state in a channel */
+type StatusReportState = {
+  /** Pointer waiting on its window, until it is sent */
+  pending?: string;
+  /** The window's timer */
+  timeout?: ReturnType<typeof setTimeout>;
+  /** Newest pointer the server has been asked to store */
+  requested?: string;
+  /** Retry of a failed request, waiting on its delay */
+  retry?: ReturnType<typeof setTimeout>;
+};
+
+/**
  * Where an end-to-end encrypted message handed to
  * {@link Channel.noteEncryptedMessage} came from.
  *
@@ -1769,8 +1787,12 @@ export class Channel {
    * second and a half before a reload is not lost.
    */
   flushAck(): void {
-    // A delivered report waiting on its window goes with the acks
-    if (this.#deliveredTimeout !== undefined) this.#sendDelivered(true);
+    // Delivered and opened reports waiting on their windows go with the acks
+    for (const kind of ["delivered", "opened"] as const) {
+      if (this.#reports[kind].timeout !== undefined) {
+        this.#sendReport(kind, true);
+      }
+    }
 
     const messageId = this.#ackPending;
     if (this.#ackTimeout === undefined || !messageId) return;
@@ -2062,13 +2084,14 @@ export class Channel {
     return moved;
   }
 
-  /** Delivered pointer waiting on its window, until it is sent */
-  #deliveredPending?: string;
-  #deliveredTimeout?: ReturnType<typeof setTimeout>;
-  /** Newest delivered pointer the server has been asked to store */
-  #deliveredRequested?: string;
-  /** Retry of a failed delivered request, waiting on its delay */
-  #deliveredRetry?: ReturnType<typeof setTimeout>;
+  /**
+   * Delivered and opened reports: each has its own window, retry and
+   * forward-only pointers, and the same request and failure handling
+   */
+  readonly #reports: Record<StatusReportKind, StatusReportState> = {
+    delivered: {},
+    opened: {},
+  };
   /**
    * Ids handed to {@link noteEncryptedMessage}: envelope ids, the only ids
    * that reach `lastMessageId` without the server having sent them as a
@@ -2093,7 +2116,7 @@ export class Channel {
   }
   /**
    * Newest message of the channel when the user last marked it unread;
-   * {@link noteOpened} acks nothing up to here
+   * {@link noteOpened} reports nothing up to here
    */
   #openedHold?: string;
 
@@ -2181,16 +2204,49 @@ export class Channel {
   }
 
   /**
-   * Drop every delivered report still waiting on its window or a retry.
-   * Called for every channel by {@link Client.logout}.
+   * Whether `messageId` may be reported opened here now: see
+   * {@link canReportStatus}, and the id is shaped like a message id, is not
+   * an end-to-end encrypted row or a recorded envelope id, and is past the
+   * newest message when the channel was last marked unread. Checked when
+   * the report is made and again right before each request.
+   */
+  #mayReportOpened(messageId: string): boolean {
+    if (!this.canReportStatus() || !isStatusPointer(messageId)) return false;
+
+    if (this.#collection.client.e2ee?.isEncryptedMessage(messageId) === true) {
+      return false;
+    }
+    // A seeded envelope id, even with an adapter that calls this plain
+    if (this.#envelopeIds.has(messageId)) return false;
+
+    // "Mark as unread" holds until a newer message arrives
+    return this.#openedHold === undefined || messageId > this.#openedHold;
+  }
+
+  /**
+   * Whether `messageId` may be sent as a `kind` report here now
+   * @param kind Which report
+   * @param messageId Pointer to report
+   */
+  #mayReport(kind: StatusReportKind, messageId: string): boolean {
+    return kind === "delivered"
+      ? this.#mayReportDelivered(messageId)
+      : this.#mayReportOpened(messageId);
+  }
+
+  /**
+   * Drop every delivered and opened report still waiting on its window or
+   * a retry. Called for every channel by {@link Client.stopMessageStatus}.
    * @internal
    */
   cancelStatusReports(): void {
-    clearTimeout(this.#deliveredTimeout);
-    clearTimeout(this.#deliveredRetry);
-    this.#deliveredTimeout = undefined;
-    this.#deliveredRetry = undefined;
-    this.#deliveredPending = undefined;
+    for (const report of Object.values(this.#reports)) {
+      clearTimeout(report.timeout);
+      clearTimeout(report.retry);
+      report.timeout = undefined;
+      report.retry = undefined;
+      report.pending = undefined;
+    }
   }
 
   /**
@@ -2276,79 +2332,92 @@ export class Channel {
   noteDelivered(messageId: string, delayMs = 1500): void {
     untrack(() => {
       if (!this.#mayReportDelivered(messageId)) return;
-
-      // Forward only, against what waits and what was already sent
-      for (const known of [this.#deliveredPending, this.#deliveredRequested]) {
-        if (known !== undefined && messageId <= known) return;
-      }
-
-      this.#deliveredPending = messageId;
-      if (this.#deliveredTimeout === undefined) {
-        this.#deliveredTimeout = setTimeout(
-          () => this.#sendDelivered(false),
-          delayMs,
-        );
-      }
+      this.#noteReport("delivered", messageId, delayMs);
     });
   }
 
   /**
-   * Send the waiting delivered report
-   * @param keepalive Send in a way that survives the page going away
+   * Queue a `kind` report for `messageId`, already checked by the caller:
+   * merged into the window, forward only
+   * @param kind Which report
+   * @param messageId Pointer to report
+   * @param delayMs How long the window waits
    */
-  #sendDelivered(keepalive: boolean): void {
-    clearTimeout(this.#deliveredTimeout);
-    this.#deliveredTimeout = undefined;
-    const messageId = this.#deliveredPending;
-    this.#deliveredPending = undefined;
+  #noteReport(
+    kind: StatusReportKind,
+    messageId: string,
+    delayMs: number,
+  ): void {
+    const report = this.#reports[kind];
 
-    if (messageId) {
-      void this.#putDelivered(
-        messageId,
-        this.#deliveredRequested,
-        0,
-        keepalive,
-      );
+    // Forward only, against what waits and what was already sent
+    for (const known of [report.pending, report.requested]) {
+      if (known !== undefined && messageId <= known) return;
+    }
+
+    report.pending = messageId;
+    if (report.timeout === undefined) {
+      report.timeout = setTimeout(() => this.#sendReport(kind, false), delayMs);
     }
   }
 
   /**
-   * Send one delivered request, retrying a failed attempt twice
+   * Send the waiting `kind` report
+   * @param kind Which report
+   * @param keepalive Send in a way that survives the page going away
+   */
+  #sendReport(kind: StatusReportKind, keepalive: boolean): void {
+    const report = this.#reports[kind];
+    clearTimeout(report.timeout);
+    report.timeout = undefined;
+    const messageId = report.pending;
+    report.pending = undefined;
+
+    if (messageId) {
+      void this.#putReport(kind, messageId, report.requested, 0, keepalive);
+    }
+  }
+
+  /**
+   * Send one `kind` request (`PUT /channels/:c/<kind>/:m`, no body),
+   * retrying a failed attempt twice
+   * @param kind Which report
    * @param messageId Id to report
    * @param previous What was reported before, restored when this one fails
    * @param attempt Zero-based attempt counter
    * @param keepalive Send in a way that survives the page going away
    */
-  async #putDelivered(
+  async #putReport(
+    kind: StatusReportKind,
     messageId: string,
     previous: string | undefined,
     attempt: number,
     keepalive: boolean,
   ): Promise<void> {
+    const report = this.#reports[kind];
+
     // A retry has fired, so its handle is spent. A first attempt keeps the
     // handle of an older report's retry still waiting, so a logout can
     // still clear it (that retry skips itself below anyway)
-    if (attempt > 0) this.#deliveredRetry = undefined;
+    if (attempt > 0) report.retry = undefined;
 
     // A retry is skipped once a newer report went out
-    if (attempt > 0 && this.#deliveredRequested !== messageId) return;
+    if (attempt > 0 && report.requested !== messageId) return;
 
     // The feature, the setting, the conversation or the row may have changed
     // while the report waited
-    if (!untrack(() => this.#mayReportDelivered(messageId))) {
-      if (this.#deliveredRequested === messageId) {
-        this.#deliveredRequested = previous;
-      }
+    if (!untrack(() => this.#mayReport(kind, messageId))) {
+      if (report.requested === messageId) report.requested = previous;
       return;
     }
 
     const client = this.#collection.client;
-    this.#deliveredRequested = messageId;
+    report.requested = messageId;
 
     let retry = true;
     try {
-      // Raw fetch: the route is newer than stoat-api
-      const url = `${client.options.baseURL}/channels/${this.id}/delivered/${messageId}`;
+      // Raw fetch: the routes are newer than stoat-api
+      const url = `${client.options.baseURL}/channels/${this.id}/${kind}/${messageId}`;
       const response = await fetch(url, {
         method: "PUT",
         headers: client.api.auth,
@@ -2364,56 +2433,75 @@ export class Channel {
       // Network failure: retried below
     }
 
-    if (this.#deliveredRequested !== messageId) return;
+    if (report.requested !== messageId) return;
 
     if (retry && attempt < 2) {
-      clearTimeout(this.#deliveredRetry);
-      this.#deliveredRetry = setTimeout(
-        () => void this.#putDelivered(messageId, previous, attempt + 1, false),
+      clearTimeout(report.retry);
+      report.retry = setTimeout(
+        () =>
+          void this.#putReport(kind, messageId, previous, attempt + 1, false),
         2000 * (attempt + 1),
       );
       return;
     }
 
     // Let a later report of the same id go out again
-    this.#deliveredRequested = previous;
-    console.warn(`[stoat.js] delivered for ${this.id} failed`);
+    report.requested = previous;
+    console.warn(`[stoat.js] ${kind} for ${this.id} failed`);
   }
 
   /**
    * The session user has this direct message open (shown, scrolled to the
-   * end, window focused and visible, app not locked): ack its newest
-   * message, which also moves their opened pointer for the other person's
-   * opened marks. Unlike the ordinary read path it runs for a muted direct
-   * message as well.
+   * end, window focused and visible, app not locked): report its newest
+   * message opened, `PUT /channels/:c/opened/:m`, for the other person's
+   * opened marks (the server lifts the delivered pointer with it). Runs for
+   * a muted direct message as well.
+   *
+   * It never acks: the read pointer and the unread state are the ack's
+   * alone, and the ack tells the other person nothing. So it neither clears
+   * nor undoes a "mark as unread"; that mark still holds it back until a
+   * newer message arrives (the person said they have not read it).
    *
    * Does nothing, and sends nothing, unless {@link canReportStatus} holds
    * (so never with an E2EE adapter that does not answer exactly `true` to
-   * `isPlainConversation`: the newest id may then be an envelope id), the
-   * newest message is not an end-to-end encrypted row and is past the read
-   * pointer, and the channel has not been marked unread since that message
-   * arrived. The ack goes through {@link ack}, debounce included.
+   * `isPlainConversation`: the newest id may then be an envelope id), and
+   * the newest message is not an end-to-end encrypted row or a recorded
+   * envelope id and is past the last "mark as unread". Batched, forward
+   * only, re-checked, retried and flushed exactly like {@link noteDelivered}
+   * (1.5 s window, `flushAck` with keepalive, `FeatureDisabled` turns message
+   * status off for the session). Forward only against what this channel
+   * already reported opened, NOT the read pointer: the ordinary read path
+   * usually acks first.
+   *
+   * `upTo` bounds the report to the newest message actually seen, so one
+   * that arrived after the view last looked is not reported opened: a
+   * well-formed bound is reported, clamped to the newest message. A bound
+   * that is not shaped like a message id reports nothing for this call (it
+   * never falls back to the newest message; a report already waiting from
+   * an earlier call is left as it was). Within one window the report is
+   * never past the last bound given: a waiting report beyond it is pulled
+   * back to it, or dropped when that is not newer than what was sent.
+   * Without `upTo` the newest message is reported, as before.
+   * @param upTo Newest message id actually on screen
    * @requires `DirectMessage`
    */
-  noteOpened(): void {
+  noteOpened(upTo?: string): void {
     untrack(() => {
-      if (!this.canReportStatus()) return;
-
       const last = this.lastMessageId;
       if (!last || !isStatusPointer(last)) return;
 
-      const client = this.#collection.client;
-      if (client.e2ee?.isEncryptedMessage(last) === true) return;
-      // A seeded envelope id, even with an adapter that calls this plain
-      if (this.#envelopeIds.has(last)) return;
+      // Fail closed: a malformed bound never becomes the newest message
+      if (upTo !== undefined && !isStatusPointer(upTo)) return;
+      const id = upTo !== undefined && upTo < last ? upTo : last;
 
-      // "Mark as unread" holds until a newer message arrives
-      if (this.#openedHold !== undefined && last <= this.#openedHold) return;
+      // Never past the last bound: a waiting report beyond it is pulled back
+      const report = this.#reports.opened;
+      if (report.pending !== undefined && report.pending > id) {
+        report.pending = undefined;
+      }
 
-      const pointer = client.channelUnreads.get(this.id)?.lastMessageId;
-      if (pointer && pointer >= last) return;
-
-      void this.ack(last);
+      if (!this.#mayReportOpened(id)) return;
+      this.#noteReport("opened", id, 1500);
     });
   }
 

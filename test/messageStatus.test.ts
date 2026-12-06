@@ -23,8 +23,11 @@
  *   event or a clear drops a status read already in flight.
  * - `FeatureDisabled` turns message status off for the session; logout
  *   drops what waits.
- * - `Channel.noteOpened` acks the newest message of a muted direct message
- *   too, and never undoes a "mark as unread".
+ * - `Channel.noteOpened` sends a raw `PUT /channels/:c/opened/:m` (no body)
+ *   for the newest message, muted direct messages too, and never acks: the
+ *   read pointer stays where it was. It is batched, forward only (against
+ *   what it reported, not the read pointer), re-checked, retried and flushed
+ *   like delivered, and a "mark as unread" holds it until a newer message.
  * - Nothing is sent while the server does not advertise
  *   `features.message_status`, or while the session user has it off.
  * - The session user's `messageStatusSetting` is true unless the server
@@ -255,6 +258,10 @@ function delivered(requests: Request[]): Request[] {
 
 function acks(requests: Request[]): Request[] {
   return requests.filter((r) => r.url.includes("/ack/"));
+}
+
+function opened(requests: Request[]): Request[] {
+  return requests.filter((r) => r.url.includes("/opened/"));
 }
 
 function timers(t: TestContext): void {
@@ -510,10 +517,19 @@ test("a waiting delivered report is sent by flushAck, with keepalive", (t) => {
  * A `status` of 0 rejects, like a network failure.
  */
 function failDelivered(status: number, body?: unknown): () => void {
+  return failRoute("/delivered/", status, body);
+}
+
+/** {@link failDelivered} for the PUTs whose URL holds `segment` */
+function failRoute(
+  segment: string,
+  status: number,
+  body?: unknown,
+): () => void {
   const ok = globalThis.fetch;
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
     const response = await ok(input as never, init);
-    if (!String(input).includes("/delivered/")) return response;
+    if (!String(input).includes(segment)) return response;
     if (status === 0) throw new TypeError("network down");
     return new Response(body === undefined ? null : JSON.stringify(body), {
       status,
@@ -731,29 +747,80 @@ test("Ready reports delivered once for each direct message left unread", async (
 
 // Opened
 
-test("noteOpened acks the newest message of a muted DM", (t) => {
+test("noteOpened PUTs /opened for the newest message of a muted DM and never acks", async (t) => {
   timers(t);
   const { client, dm, requests } = setup();
   mute(client);
   assert.equal(dm.unread, false, "a muted DM never reads as unread");
 
   dm.noteOpened();
-  client.flushAcks();
+  t.mock.timers.tick(1499);
+  assert.deepEqual(requests, [], "nothing before 1.5 s");
+  t.mock.timers.tick(1);
+  await settle();
 
-  assert.deepEqual(
-    acks(requests).map((r) => r.url),
-    [`${BASE}/channels/${DM}/ack/${M2}`],
+  // The exact request: the backend route is built to match it
+  assert.deepEqual(requests, [
+    {
+      url: `${BASE}/channels/${DM}/opened/${M2}`,
+      method: "PUT",
+      keepalive: false,
+    },
+  ]);
+  assert.equal(
+    client.channelUnreads.get(DM)?.lastMessageId,
+    undefined,
+    "the read pointer is the ack's alone",
   );
-  assert.equal(client.channelUnreads.get(DM)?.lastMessageId, M2);
 
-  // Already read: nothing more
+  // Already reported: nothing more, and never an ack
   dm.noteOpened();
   client.flushAcks();
-  t.mock.timers.tick(5000);
-  assert.equal(acks(requests).length, 1);
+  t.mock.timers.tick(60_000);
+  await settle();
+  assert.equal(requests.length, 1);
+  assert.deepEqual(acks(requests), []);
 });
 
-test("noteOpened never undoes a mark as unread until a newer message arrives", async (t) => {
+test("noteOpened sends no body and the session's auth headers", async (t) => {
+  timers(t);
+  const { client, dm } = setup();
+  const seen: RequestInit[] = [];
+  const ok = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    if (String(input).includes("/opened/")) seen.push(init ?? {});
+    return ok(input as never, init);
+  }) as never;
+
+  dm.noteOpened();
+  t.mock.timers.tick(1500);
+  await settle();
+
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].body, undefined);
+  assert.deepEqual(seen[0].headers, client.api.auth);
+});
+
+test("noteOpened reports even when the read pointer is already at the newest message", async (t) => {
+  timers(t);
+  const { client, dm, requests } = setup();
+
+  // The ordinary read path acked first, as an unmuted open DM does
+  await dm.ack(M2, true);
+  await settle();
+  assert.equal(client.channelUnreads.get(DM)?.lastMessageId, M2);
+  requests.length = 0;
+
+  dm.noteOpened();
+  t.mock.timers.tick(1500);
+
+  assert.deepEqual(
+    requests.map((r) => r.url),
+    [`${BASE}/channels/${DM}/opened/${M2}`],
+  );
+});
+
+test("noteOpened never undoes a mark as unread, and is held by it until a newer message arrives", async (t) => {
   timers(t);
   const { client, dm, requests, fire } = setup();
 
@@ -765,16 +832,348 @@ test("noteOpened never undoes a mark as unread until a newer message arrives", a
   dm.noteOpened();
   client.flushAcks();
   t.mock.timers.tick(5000);
-  assert.deepEqual(acks(requests), []);
+  assert.deepEqual(requests, []);
   assert.equal(client.channelUnreads.get(DM)?.lastMessageId, M1);
 
   await fire(message(M3, OTHER));
   dm.noteOpened();
-  client.flushAcks();
+  t.mock.timers.tick(1500);
   assert.deepEqual(
-    acks(requests).map((r) => r.url),
-    [`${BASE}/channels/${DM}/ack/${M3}`],
+    opened(requests).map((r) => r.url),
+    [`${BASE}/channels/${DM}/opened/${M3}`],
   );
+  assert.deepEqual(acks(requests), []);
+  assert.equal(
+    client.channelUnreads.get(DM)?.lastMessageId,
+    M1,
+    "still unread: opened never acks",
+  );
+});
+
+test("opened reports in one window merge into one PUT for the newest id", async (t) => {
+  timers(t);
+  const { client, dm, requests, fire } = setup();
+  mute(client);
+
+  dm.noteOpened();
+  t.mock.timers.tick(1000);
+  // This user's own message is the newest: reported as it would be acked
+  await fire(message(M3, ME));
+  dm.noteOpened();
+  t.mock.timers.tick(500);
+
+  assert.deepEqual(
+    opened(requests).map((r) => r.url),
+    [`${BASE}/channels/${DM}/opened/${M3}`],
+  );
+
+  // A newer one starts a new window
+  await fire(message(M4, OTHER));
+  dm.noteOpened();
+  t.mock.timers.tick(1500);
+  assert.deepEqual(
+    opened(requests).map((r) => r.url.split("/").pop()),
+    [M3, M4],
+  );
+  assert.deepEqual(acks(requests), []);
+});
+
+test("a waiting opened report is sent by flushAck, with keepalive", (t) => {
+  timers(t);
+  const { client, dm, requests } = setup();
+
+  dm.noteOpened();
+  client.flushAcks();
+  assert.deepEqual(requests, [
+    {
+      url: `${BASE}/channels/${DM}/opened/${M2}`,
+      method: "PUT",
+      keepalive: true,
+    },
+  ]);
+
+  t.mock.timers.tick(5000);
+  assert.equal(requests.length, 1);
+});
+
+test("a failed opened PUT is retried twice, then the id may be reported again", async (t) => {
+  timers(t);
+  const { dm, requests } = setup();
+  const restore = failRoute("/opened/", 500);
+  const warn = t.mock.method(console, "warn", noop);
+
+  dm.noteOpened();
+  t.mock.timers.tick(1500);
+  await settle();
+  t.mock.timers.tick(2000);
+  await settle();
+  t.mock.timers.tick(4000);
+  await settle();
+  t.mock.timers.tick(60_000);
+  await settle();
+  assert.equal(opened(requests).length, 3, "the first try and two retries");
+  assert.equal(warn.mock.callCount(), 1);
+
+  restore();
+  dm.noteOpened();
+  t.mock.timers.tick(1500);
+  assert.equal(opened(requests).length, 4);
+  assert.ok(opened(requests).every((r) => r.url.endsWith(`/${M2}`)));
+});
+
+test("a refused opened PUT (4xx) is not retried", async (t) => {
+  timers(t);
+  const { dm, requests } = setup();
+  failRoute("/opened/", 429);
+  t.mock.method(console, "warn", noop);
+
+  dm.noteOpened();
+  t.mock.timers.tick(1500);
+  await settle();
+  t.mock.timers.tick(60_000);
+  await settle();
+
+  assert.equal(opened(requests).length, 1);
+});
+
+test("FeatureDisabled on an opened PUT turns message status off for the session", async (t) => {
+  timers(t);
+  const { client, dm, requests, fire } = setup();
+  failRoute("/opened/", 400, {
+    type: "FeatureDisabled",
+    feature: "message_status",
+  });
+  t.mock.method(console, "warn", noop);
+  mute(client);
+
+  dm.noteOpened();
+  t.mock.timers.tick(1500);
+  await settle();
+  assert.equal(client.messageStatusSupported(), false);
+
+  await fire(message(M3, OTHER));
+  dm.noteDelivered(M3);
+  dm.noteOpened();
+  client.flushAcks();
+  await dm.fetchStatus();
+  t.mock.timers.tick(60_000);
+  await settle();
+
+  assert.deepEqual(
+    requests.map((r) => r.url),
+    [`${BASE}/channels/${DM}/opened/${M2}`],
+    "only the refused report",
+  );
+});
+
+test("noteOpened sends nothing while any gate is off", async (t) => {
+  timeouts(t);
+  const NOT_MINE = "01K8A000000000000000000008";
+
+  const gates: [string, (h: Harness) => Promise<void> | void][] = [
+    ["all gates on (control)", noop],
+    ["feature not advertised", (h) => void h.client.disableMessageStatus()],
+    [
+      "own setting off",
+      (h) =>
+        h.fire({
+          type: "UserUpdate",
+          id: ME,
+          data: { privacy: { message_status: false } },
+          clear: [],
+        }),
+    ],
+    [
+      "adapter without isPlainConversation",
+      (h) => {
+        h.client.e2ee = { isEncryptedMessage: () => false } as never;
+      },
+    ],
+    [
+      "adapter answering false",
+      (h) => {
+        h.client.e2ee = {
+          isEncryptedMessage: () => false,
+          isPlainConversation: () => false,
+        } as never;
+      },
+    ],
+    [
+      "adapter answering a truthy non-true",
+      (h) => {
+        h.client.e2ee = {
+          isEncryptedMessage: () => false,
+          isPlainConversation: () => 1,
+        } as never;
+      },
+    ],
+    [
+      "protected",
+      (h) =>
+        h.client.channels.updateUnderlyingObject(
+          DM,
+          "protected" as never,
+          true as never,
+        ),
+    ],
+    ["status known off", (h) => h.fire(status(DM, OTHER, false))],
+    [
+      "bot session",
+      (h) =>
+        h.client.users.updateUnderlyingObject(ME, "bot", {
+          owner: OTHER,
+        } as never),
+    ],
+  ];
+
+  for (const [name, gate] of gates) {
+    const h = setup();
+    mute(h.client);
+    await gate(h);
+
+    h.dm.noteOpened();
+    t.mock.timers.tick(60_000);
+    h.client.flushAcks();
+    await settle();
+
+    assert.deepEqual(
+      h.requests.map((r) => r.url),
+      name.endsWith("(control)") ? [`${BASE}/channels/${DM}/opened/${M2}`] : [],
+      name,
+    );
+  }
+
+  // Not a recipient of the DM, a group and a server channel
+  const h = setup();
+  const elsewhere = [
+    h.client.channels.getOrCreate(NOT_MINE, {
+      _id: NOT_MINE,
+      channel_type: "DirectMessage",
+      active: true,
+      recipients: [OTHER, THIRD],
+      last_message_id: M2,
+    } as never),
+    h.client.channels.get(GROUP)!,
+    h.client.channels.getOrCreate(SERVER_CHANNEL, {
+      _id: SERVER_CHANNEL,
+      channel_type: "TextChannel",
+      server: "01K8A000000000000000000009",
+      name: "general",
+      last_message_id: M2,
+    } as never),
+  ];
+  for (const channel of elsewhere) channel.noteOpened();
+  t.mock.timers.tick(60_000);
+  h.client.flushAcks();
+  await settle();
+  assert.deepEqual(h.requests, [], "not this user's 1:1 DM");
+});
+
+test("a waiting opened report is checked again before it is sent", async (t) => {
+  const changes: [string, Change][] = [
+    [
+      "setting turned off",
+      (h) =>
+        h.fire({
+          type: "UserUpdate",
+          id: ME,
+          data: { privacy: { message_status: false } },
+          clear: [],
+        }),
+    ],
+    [
+      "conversation no longer plain",
+      (_h, flags) => {
+        flags.plain = false;
+      },
+    ],
+    [
+      "row now encrypted",
+      (_h, flags) => {
+        flags.encrypted = true;
+      },
+    ],
+    ["status turned off", (h) => h.fire(status(DM, OTHER, false))],
+    ["feature turned off", (h) => h.client.disableMessageStatus()],
+    ["marked unread", (h) => h.dm.ack(M1, true, true, true)],
+  ];
+
+  timers(t);
+  for (const [name, change] of changes) {
+    const h = setup();
+    const flags = { plain: true, encrypted: false };
+    h.client.e2ee = {
+      isEncryptedMessage: (id: string) => flags.encrypted && id === M2,
+      isPlainConversation: () => flags.plain,
+    } as never;
+
+    h.dm.noteOpened();
+    await change(h, flags);
+    t.mock.timers.tick(1500);
+    await settle();
+
+    assert.deepEqual(opened(h.requests), [], name);
+  }
+});
+
+test("stopMessageStatus drops a waiting opened report and its retry", async (t) => {
+  timers(t);
+  const first = setup();
+  first.dm.noteOpened();
+  first.client.stopMessageStatus();
+  t.mock.timers.tick(60_000);
+  await settle();
+  assert.deepEqual(first.requests, [], "window");
+
+  const second = setup();
+  const restore = failRoute("/opened/", 500);
+  t.mock.method(console, "warn", noop);
+  second.dm.noteOpened();
+  t.mock.timers.tick(1500);
+  await settle();
+  restore();
+  second.client.stopMessageStatus();
+  t.mock.timers.tick(60_000);
+  await settle();
+  assert.equal(opened(second.requests).length, 1, "retry");
+});
+
+test("cancelStatusReports drops a waiting opened report and its retry while status stays on", async (t) => {
+  timers(t);
+  // With the feature still on, the cancel is all that stops these
+  const first = setup();
+  first.dm.noteOpened();
+  first.dm.cancelStatusReports();
+  t.mock.timers.tick(60_000);
+  await settle();
+  assert.deepEqual(first.requests, [], "window");
+
+  const second = setup();
+  const restore = failRoute("/opened/", 500);
+  t.mock.method(console, "warn", noop);
+  second.dm.noteOpened();
+  t.mock.timers.tick(1500);
+  await settle();
+  restore();
+  second.dm.cancelStatusReports();
+  t.mock.timers.tick(60_000);
+  await settle();
+  assert.equal(opened(second.requests).length, 1, "retry");
+  assert.equal(second.client.messageStatusSupported(), true);
+});
+
+test("delivered and opened are reported separately for the same message", async (t) => {
+  timers(t);
+  const { dm, requests, fire } = setup();
+
+  await fire(message(M3, OTHER));
+  dm.noteOpened();
+  t.mock.timers.tick(1500);
+
+  assert.deepEqual(requests.map((r) => r.url).sort(), [
+    `${BASE}/channels/${DM}/delivered/${M3}`,
+    `${BASE}/channels/${DM}/opened/${M3}`,
+  ]);
 });
 
 // Feature gate
@@ -822,6 +1221,7 @@ test("nothing is reported while the session user has message status off", async 
   t.mock.timers.tick(5000);
 
   assert.deepEqual(delivered(requests), []);
+  assert.deepEqual(opened(requests), []);
   assert.deepEqual(acks(requests), []);
 });
 
@@ -976,6 +1376,7 @@ for (const [answer, extra] of NOT_PLAIN) {
     await settle();
 
     assert.deepEqual(delivered(requests), []);
+    assert.deepEqual(opened(requests), []);
     assert.deepEqual(acks(requests), []);
   });
 }
@@ -997,7 +1398,7 @@ test("with an E2EE adapter answering true, the DM reports as plain", async (t) =
   );
 });
 
-test("noteOpened never acks a seeded envelope id when the adapter has no isPlainConversation", async (t) => {
+test("noteOpened never reports or acks a seeded envelope id when the adapter has no isPlainConversation", async (t) => {
   timeouts(t);
   const { client, dm, requests } = setup();
   client.e2ee = { isEncryptedMessage: () => false } as never;
@@ -1009,6 +1410,7 @@ test("noteOpened never acks a seeded envelope id when the adapter has no isPlain
   t.mock.timers.tick(60_000);
   await settle();
 
+  assert.deepEqual(opened(requests), []);
   assert.deepEqual(acks(requests), []);
   assert.notEqual(client.channelUnreads.get(DM)?.lastMessageId, ENCRYPTED);
 });
@@ -1112,7 +1514,7 @@ for (const [peer, change] of [
   ["blocked", { relationship: "Blocked" }],
   ["blocking this user", { relationship: "BlockedOther" }],
 ] as const) {
-  test(`no delivered PUT or open ack when the other person is ${peer}`, async (t) => {
+  test(`no delivered or opened PUT and no ack when the other person is ${peer}`, async (t) => {
     timers(t);
     const { client, dm, requests, fire } = setup();
     client.users.updateUnderlyingObject(OTHER, change as never);
@@ -1124,6 +1526,7 @@ for (const [peer, change] of [
     t.mock.timers.tick(60_000);
 
     assert.deepEqual(delivered(requests), []);
+    assert.deepEqual(opened(requests), []);
     assert.deepEqual(acks(requests), []);
   });
 }
@@ -1215,7 +1618,7 @@ test("a protected DM reports nothing and reads nothing", async (t) => {
   assert.deepEqual(requests, []);
 });
 
-test("noteOpened never acks an encrypted row", async (t) => {
+test("noteOpened never reports or acks an encrypted row", async (t) => {
   timers(t);
   const { client, dm, requests } = setup();
   client.e2ee = {
@@ -1228,6 +1631,7 @@ test("noteOpened never acks an encrypted row", async (t) => {
   client.flushAcks();
   t.mock.timers.tick(60_000);
 
+  assert.deepEqual(opened(requests), []);
   assert.deepEqual(acks(requests), []);
 });
 
@@ -1311,6 +1715,7 @@ test("an adapter answering true still never reports or acks a seeded envelope id
   await settle();
 
   assert.deepEqual(delivered(requests), []);
+  assert.deepEqual(opened(requests), []);
   assert.deepEqual(acks(requests), []);
 });
 
@@ -1512,4 +1917,102 @@ test("a status read in flight when message status stops stores nothing", async (
   await pending;
 
   assert.equal(client.channelStatus.has(DM), false);
+});
+
+// The opened bound (noteOpened(upTo))
+
+/** Opened ids sent so far */
+function openedIds(requests: Request[]): (string | undefined)[] {
+  return opened(requests).map((r) => r.url.split("/").pop());
+}
+
+test("noteOpened(upTo) reports the bound, not the newest message", async (t) => {
+  timers(t);
+  const { dm, requests, fire } = setup();
+  // M4 arrived while the view still showed M3
+  await fire(message(M3, OTHER));
+  await fire(message(M4, OTHER));
+  assert.equal(dm.lastMessageId, M4);
+
+  dm.noteOpened(M3);
+  t.mock.timers.tick(1500);
+
+  assert.deepEqual(openedIds(requests), [M3]);
+});
+
+test("a bound past the newest message is clamped to it", (t) => {
+  timers(t);
+  const { dm, requests } = setup();
+  assert.equal(dm.lastMessageId, M2);
+
+  dm.noteOpened(M4);
+  t.mock.timers.tick(1500);
+
+  assert.deepEqual(openedIds(requests), [M2]);
+});
+
+test("a malformed bound sends nothing, never the newest message", async (t) => {
+  timers(t);
+  const malformed: unknown[] = [
+    "not-a-ulid",
+    "",
+    M1.toLowerCase(),
+    `${M1}0`,
+    "81K8B000000000000000000011",
+    null,
+    42,
+  ];
+  for (const upTo of malformed) {
+    const { dm, requests } = setup();
+    dm.noteOpened(upTo as never);
+    t.mock.timers.tick(60_000);
+    await settle();
+    assert.deepEqual(requests, [], JSON.stringify(upTo));
+  }
+
+  // It reports nothing for its own call; a report already waiting from a
+  // well-formed bound still goes, and never moves to the newest message
+  const { dm, requests } = setup();
+  dm.noteOpened(M1);
+  dm.noteOpened("not-a-ulid");
+  t.mock.timers.tick(1500);
+  assert.deepEqual(openedIds(requests), [M1]);
+});
+
+test("noteOpened without a bound reports the newest message as before", (t) => {
+  timers(t);
+  const { dm, requests } = setup();
+
+  dm.noteOpened(undefined);
+  t.mock.timers.tick(1500);
+  assert.deepEqual(openedIds(requests), [M2]);
+});
+
+test("merged opened calls never report past the last bound", async (t) => {
+  timers(t);
+  const { dm, requests, fire } = setup();
+  await fire(message(M3, OTHER));
+  await fire(message(M4, OTHER));
+
+  // Rising bounds in one window: the newest
+  dm.noteOpened(M1);
+  dm.noteOpened(M3);
+  t.mock.timers.tick(1500);
+  assert.deepEqual(openedIds(requests), [M3]);
+
+  // A lower bound after a higher one in the same window: pulled back, and
+  // with nothing newer than what was sent left, nothing goes
+  dm.noteOpened(M4);
+  dm.noteOpened(M2);
+  t.mock.timers.tick(1500);
+  assert.deepEqual(openedIds(requests), [M3]);
+
+  // A newest-message call followed by a bound: the bound
+  const second = setup();
+  await second.fire(message(M3, OTHER));
+  await second.fire(message(M4, OTHER));
+  second.dm.noteOpened();
+  second.dm.noteOpened(M3);
+  t.mock.timers.tick(1500);
+  assert.deepEqual(openedIds(second.requests), [M3]);
 });

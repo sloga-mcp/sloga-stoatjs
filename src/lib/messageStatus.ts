@@ -26,7 +26,7 @@ export type DirectMessageStatus = {
  * server reconnects at once, so the pass is bounded. 20 covers the direct
  * messages a person is actually waiting on after a phone wakes or a laptop
  * reconnects; an older unread one gets its pointer when it is opened (the
- * ack lifts delivered) or its next message arrives.
+ * opened report lifts delivered) or its next message arrives.
  */
 export const READY_DELIVERED_LIMIT = 20;
 

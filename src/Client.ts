@@ -1116,10 +1116,11 @@ export class Client extends AsyncEventEmitter<Events> {
   /**
    * Stop everything about message status on this client for good: turn it
    * off (see {@link Client.disableMessageStatus}), forget the last Ready's
-   * direct messages, and drop every delivered report still waiting, its
-   * retries and the Ready pass's staggered reports (which wait in the same
-   * per-channel windows). Call it when the app drops this client, whether or
-   * not it calls {@link Client.logout} (which calls this too).
+   * direct messages, and drop every delivered and opened report still
+   * waiting, its retries and the Ready pass's staggered reports (which wait
+   * in the same per-channel windows). Call it when the app drops this
+   * client, whether or not it calls {@link Client.logout} (which calls this
+   * too).
    */
   stopMessageStatus(): void {
     this.disableMessageStatus();
