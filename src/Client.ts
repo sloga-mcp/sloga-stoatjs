@@ -152,6 +152,13 @@ export type ClientConfiguration = RevoltConfig & {
      */
     message_status?: boolean;
 
+    /**
+     * Whether the server takes and enforces a disappearing timer
+     * (`ephemeral`) on 1:1 direct messages; absent on servers that predate
+     * it. Read through `Client.ephemeralDmSupported`
+     */
+    ephemeral_dm?: boolean;
+
     livekit: RevoltConfig["features"]["livekit"] & {
       /**
        * How long a call rings, in seconds, on every device; absent on
@@ -1605,6 +1612,17 @@ export class Client extends AsyncEventEmitter<Events> {
   }
 
   /**
+   * Whether the server takes and enforces a disappearing timer on 1:1
+   * direct messages (`features.ephemeral_dm`). Only `true` counts: an older
+   * server, a missing configuration or any other value is `false`, so the
+   * timer is never offered where nothing would delete the message.
+   * @returns Whether `ephemeral` may be sent on a direct message
+   */
+  ephemeralDmSupported(): boolean {
+    return this.configuration?.features?.ephemeral_dm === true;
+  }
+
+  /**
    * Update API object to use authentication.
    */
   #updateHeaders(): void {
@@ -2399,6 +2417,76 @@ export class Client extends AsyncEventEmitter<Events> {
       this.users.updateUnderlyingObject(this.user.id, "e2eeOnly", value);
     }
     return value;
+  }
+
+  /**
+   * Fetch the direct messages this account is in that carry the server's
+   * encrypted mark (`GET /e2ee/dm_marks`).
+   *
+   * The mark list is an input to the server's plain-write guard only: while
+   * a direct message is marked, a plain write into it from a session that is
+   * not bound to one of the author's devices is refused with
+   * `EncryptionRequired` (side `dm`). The app's own encrypted state never
+   * comes from this list, and a direct message missing from it never means
+   * plain text is allowed.
+   *
+   * Any session may ask, one with no device included. Ask here before
+   * asking the user for an MFA ticket for {@link clearEncryptedDmMark}:
+   * while the mark is switched off on the node this rejects with
+   * `FeatureDisabled` (`feature: "e2ee_dm_mark"`) without spending a ticket.
+   * Rejects with the parsed API error body (`FeatureDisabled`, `IsBot`), or
+   * with an `Error` when the reply is not `{ channels: string[] }`.
+   * @returns Channel ids of the marked direct messages
+   */
+  async fetchEncryptedDmMarks(): Promise<string[]> {
+    const reply = (await this.#apiReq("GET", "/e2ee/dm_marks")) as {
+      channels?: unknown;
+    } | null;
+
+    const channels = reply?.channels;
+    if (
+      !Array.isArray(channels) ||
+      !channels.every((id) => typeof id === "string")
+    ) {
+      throw new Error("Unexpected reply from /e2ee/dm_marks");
+    }
+    return channels as string[];
+  }
+
+  /**
+   * Take the server's encrypted mark off a direct message this account is
+   * in (`DELETE /e2ee/dm_marks/{channelId}`), so its plain-write guard stops
+   * refusing plain writes there for the mark. Resolves whether or not the
+   * direct message had a mark. Warning the user first is the app's job.
+   *
+   * Like {@link fetchEncryptedDmMarks}, this only feeds the server's guard:
+   * clearing never changes the app's own encrypted state for the
+   * conversation, and the app still decides for itself whether to send plain.
+   *
+   * The server consumes the MFA ticket before the route runs, so call
+   * {@link fetchEncryptedDmMarks} first: it answers `FeatureDisabled` the
+   * same way without a ticket. Rejects with the parsed API error body (the
+   * HTTP status is not kept; branch on `type`):
+   * - `FeatureDisabled` (`feature: "e2ee_dm_mark"`): the mark is switched
+   *   off on this node
+   * - `NotFound`: not a direct message of this account, a missing one
+   *   included
+   * - `EncryptionRequired` with `side`: `sender` (this account is
+   *   Encrypted-only), `recipient` (the other account is), or `dm` (this
+   *   session is not bound to one of the account's devices and the account
+   *   still has one: clear it from the app)
+   * - the ticket guard's refusal for a missing, expired or foreign ticket,
+   *   and `IsBot`
+   * @param channelId Direct message channel id
+   * @param ticket Valid MFA ticket token
+   */
+  async clearEncryptedDmMark(channelId: string, ticket: string): Promise<void> {
+    await this.#apiReq(
+      "DELETE",
+      `/e2ee/dm_marks/${encodeURIComponent(channelId)}`,
+      undefined,
+      { "X-MFA-Ticket": ticket },
+    );
   }
 
   /**
