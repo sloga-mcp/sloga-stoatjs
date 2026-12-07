@@ -13,7 +13,13 @@ export * from "./classes/index.js";
 export * from "./collections/index.js";
 export { ConnectionState, EventClient } from "./events/EventClient.js";
 export { BotFlags } from "./hydration/bot.js";
-export type { HydratedChannel } from "./hydration/channel.js";
+export { parseVoiceE2eeMode } from "./hydration/channel.js";
+export type {
+  HydratedChannel,
+  HydratedChannelVoice,
+  VoiceE2eeMode,
+  VoiceEditData,
+} from "./hydration/channel.js";
 export { MessageFlags } from "./hydration/message.js";
 export { ServerFlags } from "./hydration/server.js";
 export { UserBadges, UserFlags } from "./hydration/user.js";

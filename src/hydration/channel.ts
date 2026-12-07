@@ -76,6 +76,62 @@ export function parseChannelProtectedHistory(
   }
 }
 
+/**
+ * How calls in a server voice channel treat end-to-end encryption.
+ *
+ * - `Automatic`: encrypted while everyone in the call can, as before the
+ *   setting existed. Every channel without the setting is this.
+ * - `Open`: calls are never end-to-end encrypted.
+ * - `EncryptedOnly`: only apps with an encryption device may join.
+ *
+ * This is what the server says the channel is set to. It is not evidence
+ * that any call is encrypted; only the app in the call can tell that.
+ */
+export type VoiceE2eeMode = "Automatic" | "Open" | "EncryptedOnly";
+
+/**
+ * Read a wire `voice.e2ee_mode`. Only the three exact strings count. A
+ * missing value is `Automatic`, and so is anything unknown, so a server
+ * without the setting behaves as it always did. Never throws.
+ * @param raw Wire value
+ */
+export function parseVoiceE2eeMode(raw: unknown): VoiceE2eeMode {
+  return raw === "Open" || raw === "EncryptedOnly" ? raw : "Automatic";
+}
+
+/**
+ * Voice settings of a channel as the server reports them.
+ */
+export type HydratedChannelVoice = {
+  /** Most people allowed in the call at once, when a limit is set. */
+  maxUsers?: number;
+  /** See {@link VoiceE2eeMode}. `Automatic` when the server sent none. */
+  e2eeMode: VoiceE2eeMode;
+  /**
+   * The server sent a mode this version does not know, so `e2eeMode` reads
+   * `Automatic` without that being what the channel is set to. A settings
+   * screen should say so and not offer to change it.
+   */
+  e2eeModeUnknown: boolean;
+  /**
+   * Whether guests may join calls here. Only ever true on an `Open`
+   * channel: the server allows it nowhere else, and a `true` that arrives
+   * beside another mode is read as false.
+   */
+  allowGuests: boolean;
+};
+
+/**
+ * The `voice` object of a channel edit or create request. Leave out a key
+ * to keep what the server has stored for it.
+ */
+export type VoiceEditData = {
+  max_users?: number | null;
+  disabled?: boolean;
+  e2ee_mode?: VoiceE2eeMode;
+  allow_guests?: boolean;
+};
+
 export type HydratedChannel = {
   id: string;
   channelType: APIChannel["channel_type"] | "Thread" | "Forum";
@@ -121,7 +177,7 @@ export type HydratedChannel = {
 
   lastMessageId?: string;
 
-  voice?: { maxUsers?: number };
+  voice?: HydratedChannelVoice;
 
   // Thread ("Thread" channel_type) fields — additive, absent on other types.
   parentChannelId?: string;
@@ -266,13 +322,31 @@ export const channelHydration: Hydrate<
     // carry no `voice` field and are always callable; `Channel.isVoice`
     // answers that from the type, not from this mapper (which only runs for
     // payloads that carry the key).
+    //
+    // `e2ee_mode` and `allow_guests` are newer than the generated API type
+    // and than some servers. The server always sends the whole `voice`
+    // object, so a missing key means the default, not "unchanged".
     voice: (channel) => {
       const voice = channel.voice as
-        | { max_users?: number | null; disabled?: boolean }
+        | {
+            max_users?: number | null;
+            disabled?: boolean;
+            e2ee_mode?: unknown;
+            allow_guests?: unknown;
+          }
         | null
         | undefined;
       if (!voice || voice.disabled) return undefined;
-      return { maxUsers: voice.max_users || undefined };
+      const e2eeMode = parseVoiceE2eeMode(voice.e2ee_mode);
+      return {
+        maxUsers: voice.max_users || undefined,
+        e2eeMode,
+        e2eeModeUnknown:
+          voice.e2ee_mode !== undefined &&
+          voice.e2ee_mode !== null &&
+          voice.e2ee_mode !== e2eeMode,
+        allowGuests: voice.allow_guests === true && e2eeMode === "Open",
+      };
     },
     parentChannelId: (channel) => channel.parent_channel,
     originMessageId: (channel) => channel.origin_message_id,

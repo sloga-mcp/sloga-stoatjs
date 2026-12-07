@@ -19,6 +19,7 @@ import type {
 import { decodeTime } from "ulid";
 
 import type { ServerCollection } from "../collections/ServerCollection.js";
+import type { VoiceEditData } from "../hydration/channel.js";
 import { hydrate } from "../hydration/index.js";
 import type { ServerFlags } from "../hydration/server.js";
 import {
@@ -36,6 +37,14 @@ import { ServerBan } from "./ServerBan.js";
 import { ServerMember } from "./ServerMember.js";
 import { ServerRole } from "./ServerRole.js";
 import { User } from "./User.js";
+
+/**
+ * What {@link Server.createChannel} accepts: the generated request, with a
+ * `voice` object that may also carry `e2ee_mode` and `allow_guests`.
+ */
+export type ServerChannelCreateData = Omit<DataCreateServerChannel, "voice"> & {
+  voice?: VoiceEditData;
+};
 
 /**
  * Server Class
@@ -435,10 +444,14 @@ export class Server {
    * @param data Channel create route data
    * @returns The newly-created channel
    */
-  async createChannel(data: DataCreateServerChannel): Promise<Channel> {
+  async createChannel(
+    data: DataCreateServerChannel | ServerChannelCreateData,
+  ): Promise<Channel> {
     const channel = await this.#collection.client.api.post(
       `/servers/${this.id as ""}/channels`,
-      data,
+      // The body goes out as given. The generated type predates the newer
+      // `voice` keys.
+      data as DataCreateServerChannel,
     );
 
     const client = this.#collection.client;

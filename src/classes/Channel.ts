@@ -17,7 +17,11 @@ import type { APIRoutes } from "stoat-api";
 import { decodeTime, ulid } from "ulid";
 
 import { ChannelCollection } from "../collections/index.js";
-import type { ChannelProtectedHistory } from "../hydration/channel.js";
+import type {
+  ChannelProtectedHistory,
+  VoiceE2eeMode,
+  VoiceEditData,
+} from "../hydration/channel.js";
 import { UNREAD_COUNT_CAP } from "../hydration/channelUnread.js";
 import { hydrate } from "../hydration/index.js";
 import {
@@ -101,6 +105,21 @@ export type VoiceTokenResponse = {
   token: string;
   /** Url of the LiveKit server to connect to */
   url: string;
+};
+
+/**
+ * What {@link Channel.edit} accepts: the generated request plus the fields
+ * the generated API type does not have yet.
+ *
+ * - `voice` may carry `e2ee_mode` and `allow_guests`. A key left out keeps
+ *   what the server has stored.
+ * - `end_call: true` lets a change of the encryption mode go through while
+ *   a call is live there, by ending that call. Without it the server
+ *   refuses such a change with `VoiceCallActive`.
+ */
+export type ChannelEditData = Omit<DataEditChannel, "voice"> & {
+  voice?: VoiceEditData;
+  end_call?: boolean;
 };
 
 /**
@@ -641,6 +660,48 @@ export class Channel {
   }
 
   /**
+   * How calls in this channel treat end-to-end encryption, as the server
+   * has it set. `Automatic` for a channel with no voice settings and for a
+   * server that does not have the setting.
+   *
+   * This is a setting, not a verdict: it never means a call is encrypted.
+   */
+  get voiceE2eeMode(): VoiceE2eeMode {
+    return (
+      this.#collection.getUnderlyingObject(this.id).voice?.e2eeMode ??
+      "Automatic"
+    );
+  }
+
+  /**
+   * Whether the server sent an encryption mode this version does not know.
+   * `voiceE2eeMode` then reads `Automatic` without that being the setting.
+   */
+  get voiceE2eeModeUnknown(): boolean {
+    return (
+      this.#collection.getUnderlyingObject(this.id).voice?.e2eeModeUnknown ??
+      false
+    );
+  }
+
+  /**
+   * Whether guests may join calls in this channel. Only ever true on an
+   * `Open` channel.
+   */
+  get voiceAllowGuests(): boolean {
+    return (
+      this.#collection.getUnderlyingObject(this.id).voice?.allowGuests ?? false
+    );
+  }
+
+  /**
+   * Most people allowed in this channel's call at once, when a limit is set
+   */
+  get voiceMaxUsers(): number | undefined {
+    return this.#collection.getUnderlyingObject(this.id).voice?.maxUsers;
+  }
+
+  /**
    * URL to the channel icon
    */
   get iconURL(): string | undefined {
@@ -769,10 +830,12 @@ export class Channel {
    * Edit a channel
    * @param data Changes
    */
-  async edit(data: DataEditChannel) {
+  async edit(data: DataEditChannel | ChannelEditData) {
     const channel = await this.#collection.client.api.patch(
       `/channels/${this.id as ""}`,
-      data,
+      // The body goes out as given. The generated type predates the newer
+      // `voice` keys and `end_call`.
+      data as DataEditChannel,
     );
 
     const changes = hydrate("channel", channel, this.#collection.client, false);
