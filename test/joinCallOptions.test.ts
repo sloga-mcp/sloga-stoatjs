@@ -310,3 +310,62 @@ test("answer without rejoin is sent; answer with rejoin is not", async () => {
   assert.equal("answer" in body, false);
   assert.equal(body.rejoin, true);
 });
+
+test("{ voiceModeLevel: 2 } adds only voice_mode_level: 2, after the older keys", async () => {
+  const h = setup();
+
+  await h.channel.joinCall(undefined, true, undefined, undefined, undefined, {
+    voiceModeLevel: 2,
+  });
+
+  const { raw, body } = joinRequest(h);
+  assert.deepEqual(body, { force_disconnect: true, voice_mode_level: 2 });
+  assert.equal(raw, '{"force_disconnect":true,"voice_mode_level":2}');
+});
+
+test("voiceModeLevel is sent only as a positive integer", async () => {
+  for (const level of [0, -1, 1.5, NaN, Infinity, "2", true, null, undefined]) {
+    const h = setup();
+
+    await h.channel.joinCall(undefined, true, undefined, undefined, undefined, {
+      voiceModeLevel: level,
+    } as never);
+
+    assert.equal(
+      joinRequest(h).raw,
+      '{"force_disconnect":true}',
+      String(level),
+    );
+  }
+});
+
+test("voiceModeLevel rides along with rejoin, answer and video", async () => {
+  const h = setup();
+
+  await h.channel.joinCall("node-a", false, [OTHER], "device-1", true, {
+    answer: true,
+    video: true,
+    voiceModeLevel: 2,
+  });
+
+  assert.deepEqual(joinRequest(h).body, {
+    node: "node-a",
+    recipients: [OTHER],
+    force_disconnect: false,
+    device_id: "device-1",
+    rejoin: true,
+    video: true,
+    voice_mode_level: 2,
+  });
+});
+
+test("the answer's e2ee_mode reaches the caller untouched, and is absent when the server left it out", async () => {
+  for (const mode of ["Open", "EncryptedOnly", "SomethingNewer"]) {
+    const h = setup(200, { token: "t", url: "u", e2ee_mode: mode });
+    const auth = await h.channel.joinCall();
+    assert.deepEqual(auth, { token: "t", url: "u", e2ee_mode: mode });
+  }
+  const h = setup();
+  const auth = await h.channel.joinCall();
+  assert.equal("e2ee_mode" in (auth as object), false);
+});

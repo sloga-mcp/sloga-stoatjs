@@ -2725,7 +2725,13 @@ export class Channel {
    *   an automatic rejoin: when `rejoin` is true the key is not sent at all.
    * @param opts.video The caller pressed the video button. Only a hint shown
    *   on the callee's ring, it grants nothing.
-   * @returns LiveKit URL and Token
+   * @param opts.voiceModeLevel What this app knows about voice channel
+   *   encryption modes, sent as `voice_mode_level`. Only a positive integer
+   *   is sent. The server admits an app to an Encrypted only voice channel
+   *   only at level 2 or above.
+   * @returns LiveKit URL and Token. For a server voice channel whose
+   *   encryption mode is not Automatic the answer also carries `e2ee_mode`
+   *   (`"Open"` or `"EncryptedOnly"`), which stoat-api's type does not name.
    * @throws The raw response body as a string, such as
    *   `'{"type":"CallEnded"}'`, when the server refuses. It is not parsed:
    *   read its `type` after `JSON.parse`, never as `error.type`.
@@ -2736,7 +2742,7 @@ export class Channel {
     recipients?: (User | string)[],
     deviceId?: string,
     rejoin?: boolean,
-    opts?: { answer?: boolean; video?: boolean },
+    opts?: { answer?: boolean; video?: boolean; voiceModeLevel?: number },
   ) {
     const body = {
       node,
@@ -2747,7 +2753,8 @@ export class Channel {
     };
     return await this.#collection.client.api.post(
       `/channels/${this.id as ""}/join_call`,
-      // `device_id`, `rejoin`, `answer` and `video` are carried at runtime by
+      // `device_id`, `rejoin`, `answer`, `video` and `voice_mode_level` are
+      // carried at runtime by
       // the generic body mapper for this known route; stoat-api 0.13.5's
       // `DataJoinCall` type predates all four fields, so cast back to the
       // pre-field body type to satisfy the compiler.
@@ -2758,6 +2765,11 @@ export class Channel {
         // in its options.
         ...(opts?.answer === true && !rejoin ? { answer: true } : {}),
         ...(opts?.video === true ? { video: true } : {}),
+        ...(typeof opts?.voiceModeLevel === "number" &&
+        Number.isInteger(opts.voiceModeLevel) &&
+        opts.voiceModeLevel > 0
+          ? { voice_mode_level: opts.voiceModeLevel }
+          : {}),
       } as typeof body,
     );
   }
