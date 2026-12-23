@@ -19,6 +19,21 @@ export type WatchMediaData =
       item_name: string;
       item_kind: string;
       runtime_ms: number;
+    }
+  | {
+      /** An item on a server linked through Sloga TV */
+      provider: "sloga_tv";
+      /** Sloga's id for the linked server, not a Jellyfin server id */
+      server_id: string;
+      item_id: string;
+      runtime_ms: number;
+      /**
+       * Overwritten by the server with a fixed notice for clients without
+       * Sloga TV support. Never the title of the item.
+       */
+      item_name: string;
+      /** Never present; keeps `media.server_url` readable on the union */
+      server_url?: undefined;
     };
 
 export interface WatchSessionData {
