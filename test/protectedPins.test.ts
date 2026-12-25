@@ -8,7 +8,8 @@
  * These cases pin that the set has no removal, persists under
  * `protected-channel-pins:<userId>` only, merges with other tabs, keeps
  * working in memory when the store is corrupt or throws, and reports that
- * through `loadFailed`.
+ * through `loadFailed`. `has` answers from every user's list on the device
+ * and a change of user never empties it; writes and `all` stay per user.
  *
  * S4: a pin also holds `{ boundary, wiped }` under a second key,
  * `protected-channel-history:<userId>`. The boundary is set once, `wiped`
@@ -48,9 +49,26 @@ type MemoryStorage = {
   data: Map<string, string>;
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  readonly length?: number;
+  key?(index: number): string | null;
 };
 
+/** A store that lists its keys, like `localStorage`. */
 function memory(seed: Record<string, string> = {}): MemoryStorage {
+  const data = new Map(Object.entries(seed));
+  return {
+    data,
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => void data.set(key, value),
+    get length() {
+      return data.size;
+    },
+    key: (index) => [...data.keys()][index] ?? null,
+  };
+}
+
+/** A store with `getItem` and `setItem` only. */
+function bare(seed: Record<string, string> = {}): MemoryStorage {
   const data = new Map(Object.entries(seed));
   return {
     data,
@@ -105,18 +123,190 @@ test("pins persist under the user's key and reload in a fresh set", () => {
   assert.deepEqual(second.all().sort(), [C1, C2].sort());
 });
 
-test("another user's pins are neither loaded nor written", () => {
+test("a change of user keeps every pin for has() and writes per user", () => {
   const storage = memory();
   const pins = new ProtectedPinSet(storage);
   pins.loadFor(U1);
   pins.add(C1);
 
   pins.loadFor(U2);
-  assert.equal(pins.has(C1), false);
+  assert.equal(pins.has(C1), true, "a pin is never dropped");
+  assert.deepEqual(pins.all(), [], "all() follows the loaded user");
   pins.add(C2);
 
   assert.deepEqual(stored(storage, U1), [C1]);
   assert.deepEqual(stored(storage, U2), [C2]);
+  assert.deepEqual(pins.all(), [C2]);
+});
+
+test("has() answers from every user's list on the device", () => {
+  const storage = memory({
+    [protectedPinsKey(U1)]: JSON.stringify([C1]),
+    [protectedPinsKey(U2)]: JSON.stringify([C2]),
+  });
+  const pins = new ProtectedPinSet(storage);
+  pins.loadFor(U2);
+
+  assert.equal(pins.loadFailed, false);
+  assert.equal(pins.has(C1), true, "another user's pin counts");
+  assert.equal(pins.has(C2), true);
+  assert.equal(pins.has(C3), false);
+  assert.deepEqual(pins.all(), [C2]);
+  // Nothing is copied between the lists
+  assert.deepEqual(stored(storage, U1), [C1]);
+  assert.deepEqual(stored(storage, U2), [C2]);
+});
+
+test("a user that was never seen on this device still gets the device's pins", () => {
+  const storage = memory({ [protectedPinsKey(U1)]: JSON.stringify([C1]) });
+  const before = new Map(storage.data);
+  const pins = new ProtectedPinSet(storage);
+  pins.loadFor(U2);
+
+  assert.equal(pins.has(C1), true);
+  assert.deepEqual(pins.all(), []);
+  assert.deepEqual(storage.data, before, "nothing is written by a load");
+});
+
+test("pinning a channel another user pinned stores it for this user too", () => {
+  const storage = memory({ [protectedPinsKey(U1)]: JSON.stringify([C1]) });
+  const pins = new ProtectedPinSet(storage);
+  pins.loadFor(U2);
+  pins.add(C1);
+
+  assert.deepEqual(stored(storage, U2), [C1]);
+  assert.deepEqual(stored(storage, U1), [C1]);
+  assert.deepEqual(pins.all(), [C1]);
+});
+
+test("loadDevice reads every list with no user and writes nothing", () => {
+  const storage = memory({
+    [protectedPinsKey(U1)]: JSON.stringify([C1]),
+    [protectedPinsKey(U2)]: JSON.stringify([C2]),
+    [protectedHistoryKey(U1)]: JSON.stringify({
+      [C1]: { boundary: B1, wiped: false },
+    }),
+    unrelated: JSON.stringify([C3]),
+  });
+  const before = new Map(storage.data);
+  const pins = new ProtectedPinSet(storage);
+  pins.loadDevice();
+
+  assert.equal(pins.has(C1), true);
+  assert.equal(pins.has(C2), true);
+  assert.equal(pins.has(C3), false, "only pin lists are read");
+  assert.equal(pins.has(B1), false);
+  assert.deepEqual(pins.all(), []);
+  assert.equal(pins.historyOf(C1), undefined, "history stays per user");
+  pins.add(C3);
+  assert.deepEqual(storage.data, before, "nothing is written before a user");
+});
+
+test("an unreadable list of another user is skipped and left as it is", () => {
+  const U3 = "01K6P00000000000000000000A";
+  const storage = memory({
+    [protectedPinsKey(U1)]: "{not json",
+    [protectedPinsKey(U3)]: JSON.stringify([C1, 7, null]),
+    [protectedPinsKey(U2)]: JSON.stringify([C2]),
+  });
+  const pins = new ProtectedPinSet(storage);
+  pins.loadFor(U2);
+
+  assert.equal(pins.loadFailed, false, "this user's own list is fine");
+  assert.equal(pins.has(C2), true);
+  assert.equal(pins.has(C1), true, "the readable ids of a damaged list count");
+  assert.equal(storage.data.get(protectedPinsKey(U1)), "{not json");
+  assert.equal(
+    storage.data.get(protectedPinsKey(U3)),
+    JSON.stringify([C1, 7, null]),
+  );
+});
+
+test("a failing key listing keeps the lists read so far and this user's own", () => {
+  const data = new Map<string, string>([
+    [protectedPinsKey(U1), JSON.stringify([C1])],
+    [protectedPinsKey(U2), JSON.stringify([C2])],
+  ]);
+  const keys = [...data.keys()];
+  const storage = {
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => void data.set(key, value),
+    length: 3,
+    key(index: number): string | null {
+      if (index > 0) throw new Error("SecurityError");
+      return keys[index];
+    },
+  };
+  const pins = new ProtectedPinSet(storage);
+  assert.doesNotThrow(() => pins.loadDevice());
+  assert.equal(pins.has(C1), true);
+
+  assert.doesNotThrow(() => pins.loadFor(U2));
+  assert.equal(pins.loadFailed, false);
+  assert.equal(pins.has(C2), true);
+});
+
+test("a store that cannot list its keys is read for the loaded user only", () => {
+  const storage = bare({
+    [protectedPinsKey(U1)]: JSON.stringify([C1]),
+    [protectedPinsKey(U2)]: JSON.stringify([C2]),
+  });
+  const pins = new ProtectedPinSet(storage);
+  assert.doesNotThrow(() => pins.loadDevice());
+  assert.equal(pins.has(C1), false);
+
+  pins.loadFor(U2);
+  assert.equal(pins.loadFailed, false);
+  assert.equal(pins.has(C2), true);
+  assert.equal(pins.has(C1), false);
+
+  // Still never emptied by a change of user
+  pins.loadFor(U1);
+  assert.equal(pins.has(C2), true);
+  assert.equal(pins.has(C1), true);
+});
+
+test("a pin that could not be stored survives a change of user", () => {
+  const data = new Map<string, string>();
+  const full = {
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem(): void {
+      throw new Error("QuotaExceededError");
+    },
+    get length() {
+      return data.size;
+    },
+    key: (index: number) => [...data.keys()][index] ?? null,
+  };
+  const pins = new ProtectedPinSet(full);
+  pins.loadFor(U1);
+  assert.doesNotThrow(() => pins.add(C1));
+  assert.equal(data.size, 0);
+
+  pins.loadFor(U2);
+  assert.equal(pins.has(C1), true, "held in memory, never dropped");
+  assert.deepEqual(pins.all(), []);
+});
+
+test("history stays with the user that stored it", () => {
+  const storage = memory();
+  const first = new ProtectedPinSet(storage);
+  first.loadFor(U1);
+  first.add(C1);
+  assert.equal(first.setHistory(C1, { boundary: B1, wiped: true }), true);
+
+  const second = new ProtectedPinSet(storage);
+  second.loadFor(U2);
+  assert.equal(second.has(C1), true);
+  assert.equal(second.historyOf(C1), undefined);
+  assert.equal(second.setHistory(C1, { boundary: B2, wiped: false }), true);
+
+  assert.deepEqual(JSON.parse(storage.data.get(protectedHistoryKey(U1))!), {
+    [C1]: { boundary: B1, wiped: true },
+  });
+  assert.deepEqual(JSON.parse(storage.data.get(protectedHistoryKey(U2))!), {
+    [C1]: { boundary: B2, wiped: false },
+  });
 });
 
 test("pins added before the first load are kept and written for that user", () => {

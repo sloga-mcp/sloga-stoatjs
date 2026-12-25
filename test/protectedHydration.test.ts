@@ -106,6 +106,10 @@ function memoryStorage(seed: Record<string, string> = {}) {
   return {
     getItem: (key: string) => data.get(key) ?? null,
     setItem: (key: string, value: string) => void data.set(key, value),
+    get length() {
+      return data.size;
+    },
+    key: (index: number) => [...data.keys()][index] ?? null,
   };
 }
 
@@ -312,6 +316,41 @@ test("Ready loads the stored pins before the channels: a pinned channel without 
   assert.equal(h.client.channels.get(CH2)!.isProtected, false);
   assert.deepEqual(h.strippedIds, [CH2]);
   assert.equal(h.client.isProtectedChannel(PLAIN), false);
+});
+
+test("Ready that names another user still holds this device's pins", async () => {
+  const h = setup([CH2]);
+  await h.fire({
+    ...ready([textChannel(CH2), textChannel(PLAIN)]),
+    users: [{ ...ME_USER, _id: OTHER }],
+  });
+
+  assert.equal(h.client.isProtectedChannel(CH2), true, "the pin holds");
+  assert.equal(h.client.channels.get(CH2)!.isProtected, false);
+  assert.deepEqual(h.strippedIds, [CH2]);
+  assert.equal(h.client.isProtectedChannel(PLAIN), false);
+});
+
+test("a later Ready that names another user does not empty the pins", async () => {
+  const h = setup([CH2]);
+  await h.fire(ready([textChannel(CH2)]));
+  assert.equal(h.client.isProtectedChannel(CH2), true);
+
+  await h.fire({
+    ...ready([textChannel(CH2)]),
+    users: [{ ...ME_USER, _id: OTHER }],
+  });
+
+  assert.equal(h.client.isProtectedChannel(CH2), true, "the pin holds");
+  assert.deepEqual(h.strippedIds, [CH2, CH2]);
+});
+
+test("Ready that names no user still loads this device's pins", async () => {
+  const h = setup([CH2]);
+  await h.fire({ ...ready([textChannel(CH2)]), users: [] });
+
+  assert.equal(h.client.isProtectedChannel(CH2), true, "the pin holds");
+  assert.deepEqual(h.strippedIds, [CH2]);
 });
 
 test("ChannelUpdate protected:false cannot unset the flag and reports a strip", async () => {

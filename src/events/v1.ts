@@ -879,8 +879,11 @@ export async function handleEvent(
       break;
     }
     case "Ready": {
-      // Load this user's protected pins before any channel is applied, so
-      // the one-way flag and the D25 strip see them (plan D9a)
+      // Load the protected pins before any channel is applied, so the
+      // one-way flag and the D25 strip see them (plan D9a). Every pin on
+      // this device counts, whatever user this Ready names; the user's own
+      // list is loaded on top for writes
+      client.protectedPins.loadDevice();
       const selfId =
         event.users?.find((user) => user.relationship === "User")?._id ??
         client.user?.id;

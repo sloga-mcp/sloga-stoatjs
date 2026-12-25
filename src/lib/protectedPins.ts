@@ -8,6 +8,11 @@
  * `protected-channel-pins:<userId>`. Every storage access is guarded: an
  * unreadable or corrupt store leaves an in-memory set and `loadFailed`.
  *
+ * Whether a channel is pinned is a fact about the channel on this device,
+ * not about the signed-in account: `has` answers from every account's list
+ * in the store, and is never emptied by a change of user. Writes stay per
+ * account, and `all` lists the loaded account's pins only.
+ *
  * S4 (design 9.4 "S4"): a pin also holds the channel's pre-protect history
  * `{ boundary, wiped }`, written by the E2EE bridge from native verified
  * state only. It lives under a SECOND key,
@@ -26,14 +31,22 @@ import { ulidTimeMs } from "./protectedHistory.js";
 export type ProtectedPinStorage = {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  /**
+   * Number of stored keys. With `key`, lets the set read every account's
+   * pins; a store without them is read for the loaded user only.
+   */
+  readonly length?: number;
+  key?(index: number): string | null;
 };
+
+const PINS_KEY_PREFIX = "protected-channel-pins:";
 
 /**
  * Storage key for a user's pins.
  * @param userId User id
  */
 export function protectedPinsKey(userId: string): string {
-  return `protected-channel-pins:${userId}`;
+  return `${PINS_KEY_PREFIX}${userId}`;
 }
 
 /**
@@ -133,7 +146,10 @@ function defaultStorage(): ProtectedPinStorage | undefined {
  * One-way pin set (see module comment).
  */
 export class ProtectedPinSet {
+  /** Every pin this device holds, whichever account stored it. */
   readonly #ids = new ReactiveSet<string>();
+  /** The pins stored under the loaded user's key, plus pre-load adds. */
+  readonly #own = new Set<string>();
   readonly #history = new ReactiveMap<string, ProtectedPinHistory>();
   readonly #storage: () => ProtectedPinStorage | undefined;
   #userId: string | undefined;
@@ -157,7 +173,8 @@ export class ProtectedPinSet {
   }
 
   /**
-   * Whether a channel is pinned protected (reactive).
+   * Whether a channel is pinned protected on this device, under any
+   * account (reactive).
    * @param id Channel id
    */
   has(id: string): boolean {
@@ -165,10 +182,12 @@ export class ProtectedPinSet {
   }
 
   /**
-   * Every pinned channel id.
+   * Every channel id pinned under the loaded user (and pins added before
+   * the first load). Pins only another account stored are left out; `has`
+   * still answers true for them.
    */
   all(): string[] {
-    return [...this.#ids];
+    return [...this.#own];
   }
 
   /**
@@ -177,8 +196,9 @@ export class ProtectedPinSet {
    */
   add(id: string): void {
     if (typeof id !== "string" || !id.length) return;
-    if (this.#ids.has(id)) return;
-    this.#ids.add(id);
+    if (!this.#ids.has(id)) this.#ids.add(id);
+    if (this.#own.has(id)) return;
+    this.#own.add(id);
     this.#persist();
   }
 
@@ -225,15 +245,57 @@ export class ProtectedPinSet {
   }
 
   /**
-   * Load the pins for a user, merging them into the set. Call at the top of
-   * Ready, before the channel loop. Pins added before the first load are
-   * kept and written to this user's store; switching to a different user
-   * starts from that user's store alone.
+   * Read every account's pins on this device into the set `has` answers
+   * from. Call at the top of Ready, before the channel loop, whether or
+   * not the user id is known. Nothing is written, and no list is dropped:
+   * unreadable entries are skipped. A store that cannot list its keys is
+   * left to `loadFor`.
+   */
+  loadDevice(): void {
+    const storage = this.#storage();
+    if (!storage) return;
+    this.#readDevice(storage);
+  }
+
+  #readDevice(storage: ProtectedPinStorage): void {
+    const keys: string[] = [];
+    try {
+      const count = storage.length;
+      if (typeof count !== "number" || typeof storage.key !== "function") {
+        return;
+      }
+      for (let index = 0; index < count; index++) {
+        const key = storage.key(index);
+        if (typeof key === "string" && key.startsWith(PINS_KEY_PREFIX)) {
+          keys.push(key);
+        }
+      }
+    } catch {
+      // Keys read so far are still used
+    }
+
+    for (const key of keys) {
+      try {
+        for (const id of parseProtectedPins(storage.getItem(key)).ids) {
+          if (!this.#ids.has(id)) this.#ids.add(id);
+        }
+      } catch {
+        // Unreadable list: the others still count
+      }
+    }
+  }
+
+  /**
+   * Load the pins for a user, merging them into the set, after every other
+   * account's pins on this device (`loadDevice`). Call at the top of Ready,
+   * before the channel loop. Pins added before the first load are kept and
+   * written to this user's store. Switching to a different user keeps every
+   * pin for `has`; `all`, the history and later writes follow the new user.
    * @param userId User id
    */
   loadFor(userId: string): void {
     if (this.#userId !== undefined && this.#userId !== userId) {
-      this.#ids.clear();
+      this.#own.clear();
       this.#history.clear();
     }
     this.#userId = userId;
@@ -244,6 +306,8 @@ export class ProtectedPinSet {
       this.#loadFailed = true;
       return;
     }
+
+    this.#readDevice(storage);
 
     let raw: string | null;
     try {
@@ -256,10 +320,13 @@ export class ProtectedPinSet {
     const { ids, corrupt } = parseProtectedPins(raw);
     if (corrupt) this.#loadFailed = true;
 
-    for (const id of ids) this.#ids.add(id);
+    for (const id of ids) {
+      if (!this.#ids.has(id)) this.#ids.add(id);
+      this.#own.add(id);
+    }
 
     // Write back pins added before this load, or rewrite a corrupt store
-    if (corrupt || this.#ids.size !== new Set(ids).size) {
+    if (corrupt || this.#own.size !== new Set(ids).size) {
       this.#persist();
     }
 
@@ -345,8 +412,9 @@ export class ProtectedPinSet {
   }
 
   /**
-   * Write the set, unioned with whatever the store holds now (another tab
-   * may have added pins), under the loaded user's key.
+   * Write the loaded user's pins, unioned with whatever the store holds
+   * for that user now (another tab may have added pins), under the loaded
+   * user's key. Pins only another account stored are not copied over.
    */
   #persist(): void {
     if (this.#userId === undefined) return;
@@ -356,8 +424,11 @@ export class ProtectedPinSet {
     const key = protectedPinsKey(this.#userId);
     try {
       const stored = parseProtectedPins(storage.getItem(key)).ids;
-      for (const id of stored) this.#ids.add(id);
-      storage.setItem(key, JSON.stringify([...this.#ids]));
+      for (const id of stored) {
+        if (!this.#ids.has(id)) this.#ids.add(id);
+        this.#own.add(id);
+      }
+      storage.setItem(key, JSON.stringify([...this.#own]));
     } catch {
       // Quota or access failure: the in-memory set still holds the pin
     }
