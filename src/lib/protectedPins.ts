@@ -23,8 +23,10 @@
  * Like the pins, the history is read from every account's store and kept
  * across a change of user, and written per account. Two stored boundaries
  * for one channel cannot both be right: that channel then reads as wiped
- * and takes no new history.
+ * and takes no new history, and is stored as wiped for the loaded user.
  */
+import { untrack } from "solid-js";
+
 import { ReactiveMap } from "@solid-primitives/map";
 import { ReactiveSet } from "@solid-primitives/set";
 
@@ -165,6 +167,9 @@ export class ProtectedPinSet {
   readonly #history = new ReactiveMap<string, HeldHistory>();
   /** The ids whose history is written under the loaded user's key. */
   readonly #ownHistory = new Set<string>();
+  /** The ids marked `split`, and whether one still has to be stored. */
+  readonly #splitIds = new Set<string>();
+  #splitUnstored = false;
   readonly #storage: () => ProtectedPinStorage | undefined;
   #userId: string | undefined;
   #loadFailed = false;
@@ -175,8 +180,8 @@ export class ProtectedPinSet {
    */
   constructor(storage?: ProtectedPinStorage) {
     this.#storage = storage ? () => storage : defaultStorage;
-    // Events can arrive before the first Ready
-    this.loadDevice();
+    // Read once here, untracked: Ready reads again
+    untrack(() => this.loadDevice());
   }
 
   /**
@@ -247,10 +252,12 @@ export class ProtectedPinSet {
    * @param history Boundary and wipe state
    */
   setHistory(id: string, history: ProtectedPinHistory): boolean {
-    if (!this.#ids.has(id) || !validPinHistory(history)) return false;
+    if (!validPinHistory(history)) return false;
 
-    // Another tab may have stored this channel's history first
+    // Another tab may have pinned this channel or stored its history first
     this.#mergeStoredHistory();
+    if (this.#splitUnstored) this.#persistHistory();
+    if (!this.#ids.has(id)) return false;
 
     const held = this.#history.get(id);
     if (held) {
@@ -388,8 +395,8 @@ export class ProtectedPinSet {
     const before = this.#ownHistory.size;
     this.#adoptHistory(stored.entries, true);
 
-    // Write back history set before this load
-    if (before > 0) this.#persistHistory();
+    // Write back history set before this load, and any split found by it
+    if (before > 0 || this.#splitUnstored) this.#persistHistory();
   }
 
   /**
@@ -411,7 +418,11 @@ export class ProtectedPinSet {
           wiped: history.wiped,
         });
       } else if (held.boundary !== history.boundary) {
-        if (!held.split) this.#history.set(id, { ...held, split: true });
+        if (!held.split) {
+          this.#history.set(id, { ...held, split: true });
+          this.#splitIds.add(id);
+          this.#splitUnstored = true;
+        }
       } else if (history.wiped && !held.wiped) {
         this.#history.set(id, { ...held, wiped: true });
       }
@@ -419,13 +430,15 @@ export class ProtectedPinSet {
   }
 
   /**
-   * Merge what the store holds now into the history map (another tab may
-   * have written it).
+   * Merge what the store holds now into the history map, under every
+   * account (another tab may have written it).
    */
   #mergeStoredHistory(): void {
-    if (this.#userId === undefined) return;
     const storage = this.#storage();
     if (!storage) return;
+
+    this.#readDevice(storage);
+    if (this.#userId === undefined) return;
 
     try {
       this.#adoptHistory(
@@ -442,8 +455,9 @@ export class ProtectedPinSet {
   /**
    * Write the loaded user's history, over the readable entries the store
    * holds for other ids, under the loaded user's second key. History only
-   * another account stored is not copied over, and a `split` id is left
-   * as the store has it. The id list key is not touched.
+   * another account stored is not copied over. A `split` id is written as
+   * wiped, under the boundary this user's store has for it, or the held
+   * one. The id list key is not touched.
    */
   #persistHistory(): void {
     if (this.#userId === undefined) return;
@@ -453,17 +467,27 @@ export class ProtectedPinSet {
     const key = protectedHistoryKey(this.#userId);
     try {
       const stored = parseProtectedHistory(storage.getItem(key)).entries;
+      const boundaries = new Map(
+        stored.map(([id, history]) => [id, history.boundary]),
+      );
       const own: [string, ProtectedPinHistory][] = [];
-      for (const id of this.#ownHistory) {
+      for (const id of new Set([...this.#ownHistory, ...this.#splitIds])) {
         const held = this.#history.get(id);
-        if (held && !held.split) {
-          own.push([id, { boundary: held.boundary, wiped: held.wiped }]);
-        }
+        if (!held) continue;
+        own.push(
+          held.split
+            ? [
+                id,
+                { boundary: boundaries.get(id) ?? held.boundary, wiped: true },
+              ]
+            : [id, { boundary: held.boundary, wiped: held.wiped }],
+        );
       }
       storage.setItem(
         key,
         JSON.stringify(Object.fromEntries([...stored, ...own])),
       );
+      this.#splitUnstored = false;
     } catch {
       // Quota or access failure: the in-memory map still holds it
     }

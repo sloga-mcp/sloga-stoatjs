@@ -345,7 +345,7 @@ test("a later Ready for another account does not empty the pins", async () => {
   assert.deepEqual(h.strippedIds, [CH2, CH2]);
 });
 
-test("Ready without a user still loads the pins stored on this device", async () => {
+test("Ready loads the stored pins ahead of the user list", async () => {
   const h = setup([CH2]);
   await h.fire({ ...ready([textChannel(CH2)]), users: [] });
 
