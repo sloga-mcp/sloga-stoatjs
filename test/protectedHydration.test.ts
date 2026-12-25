@@ -106,6 +106,10 @@ function memoryStorage(seed: Record<string, string> = {}) {
   return {
     getItem: (key: string) => data.get(key) ?? null,
     setItem: (key: string, value: string) => void data.set(key, value),
+    get length() {
+      return data.size;
+    },
+    key: (index: number) => [...data.keys()][index] ?? null,
   };
 }
 
@@ -312,6 +316,73 @@ test("Ready loads the stored pins before the channels: a pinned channel without 
   assert.equal(h.client.channels.get(CH2)!.isProtected, false);
   assert.deepEqual(h.strippedIds, [CH2]);
   assert.equal(h.client.isProtectedChannel(PLAIN), false);
+});
+
+test("Ready holds pins stored under another account", async () => {
+  const h = setup([CH2]);
+  await h.fire({
+    ...ready([textChannel(CH2), textChannel(PLAIN)]),
+    users: [{ ...ME_USER, _id: OTHER }],
+  });
+
+  assert.equal(h.client.isProtectedChannel(CH2), true, "the pin holds");
+  assert.equal(h.client.channels.get(CH2)!.isProtected, false);
+  assert.deepEqual(h.strippedIds, [CH2]);
+  assert.equal(h.client.isProtectedChannel(PLAIN), false);
+});
+
+test("a later Ready for another account does not empty the pins", async () => {
+  const h = setup([CH2]);
+  await h.fire(ready([textChannel(CH2)]));
+  assert.equal(h.client.isProtectedChannel(CH2), true);
+
+  await h.fire({
+    ...ready([textChannel(CH2)]),
+    users: [{ ...ME_USER, _id: OTHER }],
+  });
+
+  assert.equal(h.client.isProtectedChannel(CH2), true, "the pin holds");
+  assert.deepEqual(h.strippedIds, [CH2, CH2]);
+});
+
+test("Ready loads the stored pins ahead of the user list", async () => {
+  const h = setup([CH2]);
+  await h.fire({ ...ready([textChannel(CH2)]), users: [] });
+
+  assert.equal(h.client.isProtectedChannel(CH2), true, "the pin holds");
+  assert.deepEqual(h.strippedIds, [CH2]);
+});
+
+test("a stored pin holds before the first Ready", () => {
+  const h = setup([CH2]);
+  assert.equal(h.client.isProtectedChannel(CH2), true);
+  assert.equal(h.client.isProtectedChannel(PLAIN), false);
+});
+
+test("the history stored with a pin holds under another account and under none", async () => {
+  const boundary = "01K6R00000000000000000000A";
+  const other = "01K6R00000000000000000000B";
+  for (const users of [[{ ...ME_USER, _id: OTHER }], []]) {
+    const h = setup([CH2]);
+    (
+      globalThis as unknown as {
+        localStorage: { setItem(key: string, value: string): void };
+      }
+    ).localStorage.setItem(
+      `protected-channel-history:${ME}`,
+      JSON.stringify({ [CH2]: { boundary, wiped: true } }),
+    );
+    await h.fire({ ...ready([textChannel(CH2)]), users });
+
+    const pins = h.client.protectedPins;
+    assert.deepEqual(pins.historyOf(CH2), { boundary, wiped: true });
+    assert.equal(
+      pins.setHistory(CH2, { boundary: other, wiped: false }),
+      false,
+    );
+    assert.equal(pins.setHistory(CH2, { boundary, wiped: false }), false);
+    assert.deepEqual(pins.historyOf(CH2), { boundary, wiped: true });
+  }
 });
 
 test("ChannelUpdate protected:false cannot unset the flag and reports a strip", async () => {
