@@ -197,9 +197,103 @@ test("loadDevice reads every list with no user and writes nothing", () => {
   assert.equal(pins.has(C3), false, "only pin lists are read");
   assert.equal(pins.has(B1), false);
   assert.deepEqual(pins.all(), []);
-  assert.equal(pins.historyOf(C1), undefined, "history stays per user");
+  assert.deepEqual(pins.historyOf(C1), { boundary: B1, wiped: false });
   pins.add(C3);
+  assert.equal(pins.setHistory(C3, { boundary: B2, wiped: false }), true);
   assert.deepEqual(storage.data, before, "nothing is written before a user");
+});
+
+test("a new set answers has() from the store before any load call", () => {
+  const storage = memory({
+    [protectedPinsKey(U1)]: JSON.stringify([C1]),
+    [protectedHistoryKey(U1)]: JSON.stringify({
+      [C1]: { boundary: B1, wiped: true },
+    }),
+  });
+  const before = new Map(storage.data);
+  const pins = new ProtectedPinSet(storage);
+
+  assert.equal(pins.has(C1), true);
+  assert.equal(pins.has(C2), false);
+  assert.deepEqual(pins.historyOf(C1), { boundary: B1, wiped: true });
+  assert.deepEqual(pins.all(), []);
+  assert.deepEqual(storage.data, before);
+});
+
+test("loadDevice drops nothing held in memory", () => {
+  const data = new Map<string, string>();
+  const full = {
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem(): void {
+      throw new Error("QuotaExceededError");
+    },
+    get length() {
+      return data.size;
+    },
+    key: (index: number) => [...data.keys()][index] ?? null,
+  };
+  const pins = new ProtectedPinSet(full);
+  pins.add(C1);
+  pins.loadDevice();
+  assert.equal(pins.has(C1), true, "added before a user");
+
+  pins.loadFor(U1);
+  pins.add(C2);
+  assert.equal(pins.setHistory(C2, { boundary: B1, wiped: true }), true);
+  pins.loadDevice();
+  assert.equal(pins.has(C1), true);
+  assert.equal(pins.has(C2), true, "the write failed, the pin stays");
+  assert.deepEqual(pins.historyOf(C2), { boundary: B1, wiped: true });
+});
+
+test("every load reads the other lists again", () => {
+  const storage = memory({ [protectedPinsKey(U1)]: JSON.stringify([C1]) });
+  const pins = new ProtectedPinSet(storage);
+  pins.loadFor(U1);
+  assert.equal(pins.has(C2), false);
+
+  // Another tab pins C2 under another account
+  storage.setItem(protectedPinsKey(U2), JSON.stringify([C2]));
+  storage.setItem(
+    protectedHistoryKey(U2),
+    JSON.stringify({ [C2]: { boundary: B2, wiped: true } }),
+  );
+  pins.loadFor(U1);
+
+  assert.equal(pins.has(C2), true);
+  assert.deepEqual(pins.historyOf(C2), { boundary: B2, wiped: true });
+  assert.deepEqual(pins.all(), [C1]);
+});
+
+test("a list that throws on read does not stop the ones after it", () => {
+  const U3 = "01K6P00000000000000000000A";
+  const data = new Map<string, string>([
+    [protectedPinsKey(U1), JSON.stringify([C1])],
+    [protectedHistoryKey(U1), JSON.stringify({})],
+    [protectedPinsKey(U2), JSON.stringify([C2])],
+    [
+      protectedHistoryKey(U2),
+      JSON.stringify({ [C2]: { boundary: B2, wiped: true } }),
+    ],
+  ]);
+  const storage = {
+    getItem(key: string): string | null {
+      if (key.endsWith(U1)) throw new Error("SecurityError");
+      return data.get(key) ?? null;
+    },
+    setItem: (key: string, value: string) => void data.set(key, value),
+    get length() {
+      return data.size;
+    },
+    key: (index: number) => [...data.keys()][index] ?? null,
+  };
+  const pins = new ProtectedPinSet(storage);
+  pins.loadFor(U3);
+
+  assert.equal(pins.loadFailed, false);
+  assert.equal(pins.has(C1), false);
+  assert.equal(pins.has(C2), true);
+  assert.deepEqual(pins.historyOf(C2), { boundary: B2, wiped: true });
 });
 
 test("an unreadable list of another user is skipped and left as it is", () => {
@@ -288,25 +382,90 @@ test("a pin that could not be stored survives a change of user", () => {
   assert.deepEqual(pins.all(), []);
 });
 
-test("history stays with the user that stored it", () => {
+test("the history one user stored holds for every user of the device", () => {
   const storage = memory();
   const first = new ProtectedPinSet(storage);
   first.loadFor(U1);
   first.add(C1);
   assert.equal(first.setHistory(C1, { boundary: B1, wiped: true }), true);
 
-  const second = new ProtectedPinSet(storage);
-  second.loadFor(U2);
-  assert.equal(second.has(C1), true);
-  assert.equal(second.historyOf(C1), undefined);
-  assert.equal(second.setHistory(C1, { boundary: B2, wiped: false }), true);
+  // U2 never pinned C1 itself
+  for (const load of [
+    (pins: ProtectedPinSet) => pins.loadFor(U2),
+    (pins: ProtectedPinSet) => pins.loadDevice(),
+    () => undefined,
+  ]) {
+    const second = new ProtectedPinSet(storage);
+    load(second);
+    assert.equal(second.has(C1), true);
+    assert.deepEqual(second.historyOf(C1), { boundary: B1, wiped: true });
+    assert.equal(second.setHistory(C1, { boundary: B2, wiped: false }), false);
+    assert.equal(second.setHistory(C1, { boundary: B2, wiped: true }), false);
+    assert.equal(second.setHistory(C1, { boundary: B1, wiped: false }), false);
+    assert.deepEqual(second.historyOf(C1), { boundary: B1, wiped: true });
+  }
 
   assert.deepEqual(JSON.parse(storage.data.get(protectedHistoryKey(U1))!), {
     [C1]: { boundary: B1, wiped: true },
   });
-  assert.deepEqual(JSON.parse(storage.data.get(protectedHistoryKey(U2))!), {
-    [C1]: { boundary: B2, wiped: false },
+  assert.equal(storage.data.has(protectedHistoryKey(U2)), false);
+});
+
+test("a wipe another user stored raises this user's history", () => {
+  const storage = memory({
+    [protectedPinsKey(U1)]: JSON.stringify([C1]),
+    [protectedPinsKey(U2)]: JSON.stringify([C1]),
+    [protectedHistoryKey(U1)]: JSON.stringify({
+      [C1]: { boundary: B1, wiped: false },
+    }),
+    [protectedHistoryKey(U2)]: JSON.stringify({
+      [C1]: { boundary: B1, wiped: true },
+    }),
   });
+  const pins = new ProtectedPinSet(storage);
+  pins.loadFor(U1);
+
+  assert.deepEqual(pins.historyOf(C1), { boundary: B1, wiped: true });
+  assert.equal(pins.setHistory(C1, { boundary: B1, wiped: false }), false);
+  assert.equal(pins.setHistory(C1, { boundary: B1, wiped: true }), true);
+});
+
+test("stored boundaries that disagree read as wiped and take no history", () => {
+  for (const user of [U1, U2, undefined]) {
+    const storage = memory({
+      [protectedPinsKey(U2)]: JSON.stringify([C1, C2]),
+      [protectedHistoryKey(U2)]: JSON.stringify({
+        [C1]: { boundary: B2, wiped: false },
+      }),
+      [protectedPinsKey(U1)]: JSON.stringify([C1, C2]),
+      [protectedHistoryKey(U1)]: JSON.stringify({
+        [C1]: { boundary: B1, wiped: false },
+      }),
+    });
+    const pins = new ProtectedPinSet(storage);
+    if (user) pins.loadFor(user);
+
+    assert.equal(pins.historyOf(C1)?.wiped, true, `wiped for ${user}`);
+    for (const history of [
+      { boundary: B1, wiped: false },
+      { boundary: B2, wiped: false },
+      { boundary: B1, wiped: true },
+      { boundary: B2, wiped: true },
+    ]) {
+      assert.equal(pins.setHistory(C1, history), false);
+    }
+
+    // A write for another channel leaves both stored boundaries as they are
+    assert.equal(pins.setHistory(C2, { boundary: B2, wiped: false }), true);
+    assert.deepEqual(
+      (storedHistory(storage, U1) as Record<string, unknown>)[C1],
+      { boundary: B1, wiped: false },
+    );
+    assert.deepEqual(
+      (storedHistory(storage, U2) as Record<string, unknown>)[C1],
+      { boundary: B2, wiped: false },
+    );
+  }
 });
 
 test("pins added before the first load are kept and written for that user", () => {
@@ -592,22 +751,67 @@ test("pin history: a stored entry for an id that is not pinned is not loaded", (
   assert.equal(pins.has(C2), false);
 });
 
-test("pin history: another user's history is neither loaded nor written", () => {
+test("pin history: a change of user keeps the history and writes per user", () => {
   const storage = memory();
   const pins = pinned(storage, C1);
   pins.setHistory(C1, { boundary: B1, wiped: false });
 
   pins.loadFor(U2);
-  assert.equal(pins.historyOf(C1), undefined);
-  pins.add(C1);
-  assert.equal(pins.setHistory(C1, { boundary: B2, wiped: true }), true);
+  assert.deepEqual(pins.historyOf(C1), { boundary: B1, wiped: false });
+  assert.equal(storedHistory(storage, U2), undefined, "a load copies nothing");
+  assert.equal(pins.setHistory(C1, { boundary: B2, wiped: true }), false);
+  assert.equal(pins.setHistory(C1, { boundary: B1, wiped: true }), true);
 
   assert.deepEqual(storedHistory(storage, U1), {
     [C1]: { boundary: B1, wiped: false },
   });
   assert.deepEqual(storedHistory(storage, U2), {
-    [C1]: { boundary: B2, wiped: true },
+    [C1]: { boundary: B1, wiped: true },
   });
+
+  // The same value again, now this user's own, writes nothing more
+  const before = new Map(storage.data);
+  assert.equal(pins.setHistory(C1, { boundary: B1, wiped: true }), true);
+  assert.deepEqual(storage.data, before);
+});
+
+test("pin history: a value another user stored is written for this user on its first set", () => {
+  const storage = memory();
+  const first = pinned(storage, C1, C2);
+  first.setHistory(C1, { boundary: B1, wiped: false });
+  first.setHistory(C2, { boundary: B2, wiped: false });
+
+  const pins = new ProtectedPinSet(storage);
+  pins.loadFor(U2);
+  assert.equal(pins.setHistory(C1, { boundary: B1, wiped: false }), true);
+  assert.deepEqual(
+    storedHistory(storage, U2),
+    { [C1]: { boundary: B1, wiped: false } },
+    "only the channel this user set",
+  );
+});
+
+test("pin history: a history that could not be stored survives a change of user", () => {
+  const data = new Map<string, string>();
+  const full = {
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem(): void {
+      throw new Error("QuotaExceededError");
+    },
+    get length() {
+      return data.size;
+    },
+    key: (index: number) => [...data.keys()][index] ?? null,
+  };
+  const pins = new ProtectedPinSet(full);
+  pins.loadFor(U1);
+  pins.add(C1);
+  assert.equal(pins.setHistory(C1, { boundary: B1, wiped: true }), true);
+
+  pins.loadFor(U2);
+  assert.deepEqual(pins.historyOf(C1), { boundary: B1, wiped: true });
+  assert.equal(pins.setHistory(C1, { boundary: B2, wiped: false }), false);
+  assert.equal(pins.setHistory(C1, { boundary: B1, wiped: false }), false);
 });
 
 test("pin history: a boundary another tab stored first wins, and its wiped is taken", () => {

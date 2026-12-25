@@ -318,7 +318,7 @@ test("Ready loads the stored pins before the channels: a pinned channel without 
   assert.equal(h.client.isProtectedChannel(PLAIN), false);
 });
 
-test("Ready that names another user still holds this device's pins", async () => {
+test("Ready holds pins stored under another account", async () => {
   const h = setup([CH2]);
   await h.fire({
     ...ready([textChannel(CH2), textChannel(PLAIN)]),
@@ -331,7 +331,7 @@ test("Ready that names another user still holds this device's pins", async () =>
   assert.equal(h.client.isProtectedChannel(PLAIN), false);
 });
 
-test("a later Ready that names another user does not empty the pins", async () => {
+test("a later Ready for another account does not empty the pins", async () => {
   const h = setup([CH2]);
   await h.fire(ready([textChannel(CH2)]));
   assert.equal(h.client.isProtectedChannel(CH2), true);
@@ -345,12 +345,44 @@ test("a later Ready that names another user does not empty the pins", async () =
   assert.deepEqual(h.strippedIds, [CH2, CH2]);
 });
 
-test("Ready that names no user still loads this device's pins", async () => {
+test("Ready without a user still loads the pins stored on this device", async () => {
   const h = setup([CH2]);
   await h.fire({ ...ready([textChannel(CH2)]), users: [] });
 
   assert.equal(h.client.isProtectedChannel(CH2), true, "the pin holds");
   assert.deepEqual(h.strippedIds, [CH2]);
+});
+
+test("a stored pin holds before the first Ready", () => {
+  const h = setup([CH2]);
+  assert.equal(h.client.isProtectedChannel(CH2), true);
+  assert.equal(h.client.isProtectedChannel(PLAIN), false);
+});
+
+test("the history stored with a pin holds under another account and under none", async () => {
+  const boundary = "01K6R00000000000000000000A";
+  const other = "01K6R00000000000000000000B";
+  for (const users of [[{ ...ME_USER, _id: OTHER }], []]) {
+    const h = setup([CH2]);
+    (
+      globalThis as unknown as {
+        localStorage: { setItem(key: string, value: string): void };
+      }
+    ).localStorage.setItem(
+      `protected-channel-history:${ME}`,
+      JSON.stringify({ [CH2]: { boundary, wiped: true } }),
+    );
+    await h.fire({ ...ready([textChannel(CH2)]), users });
+
+    const pins = h.client.protectedPins;
+    assert.deepEqual(pins.historyOf(CH2), { boundary, wiped: true });
+    assert.equal(
+      pins.setHistory(CH2, { boundary: other, wiped: false }),
+      false,
+    );
+    assert.equal(pins.setHistory(CH2, { boundary, wiped: false }), false);
+    assert.deepEqual(pins.historyOf(CH2), { boundary, wiped: true });
+  }
 });
 
 test("ChannelUpdate protected:false cannot unset the flag and reports a strip", async () => {
