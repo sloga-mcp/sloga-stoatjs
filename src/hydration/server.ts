@@ -44,12 +44,17 @@ export type HydratedServer = {
   allowGuests: boolean;
   /** Id of the voice channel guests land in; `undefined` = none designated */
   guestVoiceChannelId?: string;
+  /**
+   * Whether the server last reported itself Protected. What this device does
+   * about it is `Server.protectedMode`, which never goes back.
+   */
+  protectedMode: boolean;
 };
 
 export const serverHydration: Hydrate<
   // `discovery_requested` / `voice_region` / `afk_channel_id` / `afk_timeout` /
-  // `allow_guests` / `guest_voice_channel` are additive; stoat-api predates
-  // them.
+  // `allow_guests` / `guest_voice_channel` / `protected_mode` are additive;
+  // stoat-api predates them.
   APIServer & {
     discovery_requested?: boolean;
     voice_region?: string;
@@ -57,6 +62,7 @@ export const serverHydration: Hydrate<
     afk_timeout?: number | null;
     allow_guests?: boolean;
     guest_voice_channel?: string | null;
+    protected_mode?: boolean;
   },
   HydratedServer
 > = {
@@ -72,6 +78,7 @@ export const serverHydration: Hydrate<
     afk_timeout: "afkTimeout",
     allow_guests: "allowGuests",
     guest_voice_channel: "guestVoiceChannelId",
+    protected_mode: "protectedMode",
   },
   functions: {
     id: (server) => server._id,
@@ -102,6 +109,9 @@ export const serverHydration: Hydrate<
     // Strict: only a real `true` from the server turns guests on
     allowGuests: (server) => server.allow_guests === true,
     guestVoiceChannelId: (server) => server.guest_voice_channel ?? undefined,
+    // Only a literal `true` counts. Objects applied to a cached server go
+    // through `Client.applyServerProtectedMode` instead of this value.
+    protectedMode: (server) => server.protected_mode === true,
   },
   // These keys are spread into the INPUT, so each one only makes hydration
   // run the function of the same name; the value comes from that function
@@ -114,6 +124,7 @@ export const serverHydration: Hydrate<
     afkTimeout: undefined,
     allowGuests: false,
     guestVoiceChannelId: undefined,
+    protectedMode: false,
   }),
 };
 

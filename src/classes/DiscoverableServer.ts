@@ -1,5 +1,3 @@
-import { batch } from "solid-js";
-
 import type { File as APIFile } from "stoat-api";
 
 import type { Client } from "../Client.js";
@@ -98,17 +96,7 @@ export class DiscoverableServer {
 
     const result = await response.json();
     if (result.type === "Server") {
-      return batch(() => {
-        for (const channel of result.channels) {
-          this.client.channels.getOrCreate(channel._id, channel);
-        }
-
-        return this.client.servers.getOrCreate(
-          result.server._id,
-          result.server,
-          true,
-        );
-      });
+      return this.client.servers.adopt(result.server, result.channels);
     } else {
       throw "unreachable";
     }

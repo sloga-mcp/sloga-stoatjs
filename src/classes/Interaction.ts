@@ -148,9 +148,10 @@ export interface RespondToInteractionOptions {
    */
   ephemeral?: boolean;
   /**
-   * Channel the interaction came from (`channel_id` of the event). When
-   * given and cached, the client's plain-write guard runs before the
-   * request.
+   * Channel the interaction came from (`channel_id` of the event), cached
+   * or not. The client's plain-write checks run on it before the request;
+   * without it nothing is known about the channel, and the response is
+   * refused while this device holds a Protected server.
    */
   channelId?: string;
 }
@@ -171,10 +172,7 @@ export async function respondToInteraction(
   content?: string,
   options?: RespondToInteractionOptions,
 ): Promise<unknown> {
-  const channel = options?.channelId
-    ? client.channels.get(options.channelId)
-    : undefined;
-  if (channel) client.plainWriteGuard?.(channel, "interaction");
+  client.guardPlainWrite(options?.channelId ?? "", "interaction");
 
   return await client.channels.apiReq(
     "POST",

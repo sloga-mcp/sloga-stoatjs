@@ -38,7 +38,11 @@ function calculateBasePermission(
   },
 ): bigint {
   const user = options?.member ? options?.member.user : client.user;
-  if (user?.privileged) {
+  // A staff account has no special powers in a Protected server, as on the
+  // server; one that owns it keeps them through being the owner below
+  const inProtectedServer =
+    target instanceof Server ? target.protectedMode : target.inPinnedServer;
+  if (user?.privileged && !inProtectedServer) {
     return Permission.GrantAllSafe;
   }
 
@@ -218,8 +222,9 @@ export function calculatePermission(
   // to its parent here.
   if (target.type !== "TextChannel") return 0n;
 
-  // Mature and protected channels are closed to guests.
-  if (target.mature || client.isProtectedChannel(target.id)) return 0n;
+  // Mature and protected channels are closed to guests, and so is every
+  // channel of a Protected server.
+  if (target.mature || client.stripsPlainRows(target.id)) return 0n;
 
   // So is every channel of a mature server, and a channel whose server is
   // not loaded. The server sends `nsfw` only when it is true, and hydration

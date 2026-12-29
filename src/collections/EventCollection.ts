@@ -8,6 +8,10 @@ import {
 } from "../classes/CalendarEvent.js";
 import type { HydratedEvent } from "../hydration/event.js";
 import { hydrate } from "../hydration/index.js";
+import {
+  EncryptedOnlyBlockedError,
+  PROTECTED_SERVER_REASON,
+} from "../lib/encryptedOnly.js";
 
 import { ClassCollection } from "./Collection.js";
 
@@ -76,6 +80,27 @@ export class EventCollection extends ClassCollection<
   }
 
   /**
+   * Whether an event is not taken: its text is readable, and its server, or
+   * the channel it names, is held as Protected on this device. Events there
+   * are neither stored nor listed.
+   * @param event Event, stored or as the server sent it
+   */
+  refuses(
+    event:
+      | { server: string; channel?: string | null }
+      | { serverId: string; channelId?: string },
+  ): boolean {
+    const [serverId, channelId] =
+      "serverId" in event
+        ? [event.serverId, event.channelId]
+        : [event.server, event.channel];
+    return (
+      this.client.serverRefusesPlaintext(serverId) ||
+      (typeof channelId === "string" && this.client.isInPinnedServer(channelId))
+    );
+  }
+
+  /**
    * Fetch a single event with the caller's RSVP + authoritative attendee counts.
    */
   async fetchWithContext(id: string): Promise<CalendarEvent> {
@@ -83,6 +108,9 @@ export class EventCollection extends ClassCollection<
       "GET",
       `/events/event/${id}`,
     )) as EventWithContext;
+    if (this.refuses(data.event)) {
+      throw new EncryptedOnlyBlockedError(PROTECTED_SERVER_REASON);
+    }
 
     const event = this.upsert(data.event);
     this.updateUnderlyingObject(data.event._id, {
@@ -93,12 +121,15 @@ export class EventCollection extends ClassCollection<
   }
 
   /**
-   * Create an event in a server.
+   * Create an event in a server. Refused before any request in a Protected
+   * server: its text is readable by the server.
    */
   async createForServer(
     serverId: string,
     data: DataCreateEvent,
   ): Promise<CalendarEvent> {
+    this.client.guardPlainServerWrite(serverId, "calendar");
+    if (data.channel) this.client.guardPlainWrite(data.channel, "calendar");
     const event = (await this.apiReq("POST", `/events/server/${serverId}`, {
       body: data,
     })) as EventData;
@@ -119,10 +150,17 @@ export class EventCollection extends ClassCollection<
       query: { from, to },
     })) as EventWithOccurrences[];
 
-    return rows.map((row) => ({
-      event: this.upsert(row.event),
-      occurrences: row.occurrences,
-    }));
+    return this.#store(rows);
+  }
+
+  /** Store listed events, without the ones this device does not take. */
+  #store(rows: EventWithOccurrences[]): EventOccurrences[] {
+    return rows
+      .filter((row) => !this.refuses(row.event))
+      .map((row) => ({
+        event: this.upsert(row.event),
+        occurrences: row.occurrences,
+      }));
   }
 
   /**
@@ -146,11 +184,7 @@ export class EventCollection extends ClassCollection<
       throw error;
     }
 
-    const rows = (await response.json()) as EventWithOccurrences[];
-    return rows.map((row) => ({
-      event: this.upsert(row.event),
-      occurrences: row.occurrences,
-    }));
+    return this.#store((await response.json()) as EventWithOccurrences[]);
   }
 
   /**
@@ -162,6 +196,8 @@ export class EventCollection extends ClassCollection<
     serverId: string,
     channelId: string,
   ): Promise<ImportResultData> {
+    this.client.guardPlainServerWrite(serverId, "calendar");
+    this.client.guardPlainWrite(channelId, "calendar");
     return (await this.apiReq("POST", `/events/server/${serverId}/import`, {
       body: { channel: channelId },
     })) as ImportResultData;

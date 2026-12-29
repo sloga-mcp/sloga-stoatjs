@@ -33,7 +33,13 @@ export class ServerCollection extends ClassCollection<Server, HydratedServer> {
         this.client.channels.getOrCreate(channel._id, channel);
       }
 
-      const server = this.getOrCreate(data._id, data);
+      // This answer has whole channels where a server object has their ids
+      const server = this.getOrCreate(data._id, {
+        ...data,
+        channels: (data.channels as (string | Channel)[]).map((channel) =>
+          typeof channel === "string" ? channel : channel._id,
+        ),
+      } as APIServer);
       this.#applyProtectedFlags(channels);
       return server;
     });
@@ -46,6 +52,17 @@ export class ServerCollection extends ClassCollection<Server, HydratedServer> {
    * @param isNew Whether this object is new
    */
   getOrCreate(id: string, data: APIServer, isNew = false): Server {
+    // One-way, and for a server that is cached already too
+    this.client.applyServerProtectedMode(
+      id,
+      (data as { protected_mode?: unknown }).protected_mode,
+      true,
+    );
+    // The list of a server that is cached already counts too, though the cached
+    // object keeps its own
+    if (Array.isArray(data.channels)) {
+      this.client.noteServerChannels(id, data.channels);
+    }
     if (this.has(id) && !this.isPartial(id)) {
       return this.get(id)!;
     } else {
@@ -75,23 +92,38 @@ export class ServerCollection extends ClassCollection<Server, HydratedServer> {
 
   /**
    * Create a server
-   * @param data Server options
+   * @param data Server options; `protected_mode` makes it a Protected server,
+   *   which can't be changed afterwards
    * @returns The newly-created server
    */
-  async createServer(data: DataCreateServer): Promise<Server> {
+  async createServer(
+    data: DataCreateServer & { protected_mode?: boolean },
+  ): Promise<Server> {
     const { server, channels } = await this.client.api.post(
       `/servers/create`,
       data,
     );
 
+    return this.adopt(server, channels);
+  }
+
+  /**
+   * Store a server this user just made or joined, with its channels, from
+   * the full objects the response carried.
+   * @internal
+   * @param server Server object
+   * @param channels Its channel objects
+   * @returns The stored server
+   */
+  adopt(server: APIServer, channels: Channel[]): Server {
     return batch(() => {
       for (const channel of channels) {
         this.client.channels.getOrCreate(channel._id, channel);
       }
 
-      const created = this.getOrCreate(server._id, server, true);
+      const stored = this.getOrCreate(server._id, server, true);
       this.#applyProtectedFlags(channels);
-      return created;
+      return stored;
     });
   }
 

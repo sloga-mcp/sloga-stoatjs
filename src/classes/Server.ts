@@ -23,6 +23,12 @@ import type { ServerCollection } from "../collections/ServerCollection.js";
 import type { VoiceEditData } from "../hydration/channel.js";
 import { hydrate } from "../hydration/index.js";
 import type { ServerFlags } from "../hydration/server.js";
+import type {
+  DataCreateProtectedChannel,
+  ProtectedChannelReservation,
+  ProtectedServerMembersData,
+  ProtectedServerStateData,
+} from "../lib/protectedServer.js";
 import {
   bitwiseAndEq,
   calculatePermission,
@@ -102,6 +108,26 @@ export class Server {
   }
 
   /**
+   * Whether this is a Protected server for this device: the server says so,
+   * or this device has seen it say so once, under any account. Never goes
+   * back. Reactive.
+   */
+  get protectedMode(): boolean {
+    return (
+      this.wireProtectedMode ||
+      this.#collection.client.protectedServers.has(this.id)
+    );
+  }
+
+  /**
+   * Whether the server last reported itself Protected. Only to notice that
+   * it stopped saying so; decisions use {@link protectedMode}.
+   */
+  get wireProtectedMode(): boolean {
+    return this.#collection.getUnderlyingObject(this.id).protectedMode === true;
+  }
+
+  /**
    * Owner's user ID
    */
   get ownerId(): string {
@@ -160,7 +186,9 @@ export class Server {
   }
 
   /**
-   * Channels
+   * Channels: the held ones this server lists. A listed channel whose object
+   * names another server, or none, is left out
+   * ({@link mislabelledChannels}). Threads are never listed.
    */
   get channels(): Channel[] {
     const channelIds = this.#collection.getUnderlyingObject(this.id).channelIds;
@@ -168,7 +196,50 @@ export class Server {
 
     return [...channelIds.values()]
       .map((id) => this.#collection.client.channels.get(id)!)
-      .filter((x) => x);
+      .filter((x) => x && this.#owns(x));
+  }
+
+  /**
+   * Whether a channel's object names this server. One of which nothing but
+   * the id is held yet counts too.
+   */
+  #owns(channel: Channel): boolean {
+    const { serverId } = channel;
+    if (serverId) return serverId === this.id;
+    const { channels } = this.#collection.client;
+    return (
+      channels.isPartial(channel.id) &&
+      channels.getUnderlyingObject(channel.id).channelType === undefined
+    );
+  }
+
+  /**
+   * Held channels tied to this server whose objects name another server, or
+   * none: this server lists them, did so earlier in this session, or this
+   * device remembers them as its own. An honest server has none. They are in
+   * neither {@link channels} nor what is built on it. Reactive (Solid).
+   */
+  get mislabelledChannels(): Channel[] {
+    const client = this.#collection.client;
+    return client.channels.filter(
+      (channel) =>
+        !this.#owns(channel) &&
+        (client.isListedBy(this.id, channel.id) ||
+          client.protectedServers.serverOf(channel.id) === this.id),
+    );
+  }
+
+  /**
+   * Held channels whose objects name this server but which it doesn't list:
+   * its threads and forum posts, which are never listed, and any other
+   * channel it leaves out. Tell them apart by `isThread`. Reactive (Solid).
+   */
+  get unlistedChannels(): Channel[] {
+    const { channelIds } = this;
+    return this.#collection.client.channels.filter(
+      (channel) =>
+        channel.serverId === this.id && channelIds?.has(channel.id) !== true,
+    );
   }
 
   /**
@@ -539,10 +610,7 @@ export class Server {
     );
 
     batch(() => {
-      this.#collection.updateUnderlyingObject(
-        this.id,
-        hydrate("server", reply, this.#collection.client, false),
-      );
+      this.#applyReply(reply);
 
       // Strict, and not limited to edits that name `allow_guests`: the reply
       // is a full server object whose `allow_guests` key is absent exactly
@@ -560,19 +628,129 @@ export class Server {
    * @param roleIds Role IDs
    */
   async setRoleOrdering(roleIds: string[]): Promise<void> {
-    this.#collection.updateUnderlyingObject(
+    const reply = await this.#collection.client.api.patch(
+      `/servers/${this.id as ""}/roles/ranks`,
+      {
+        ranks: roleIds,
+      },
+    );
+    // The generated type of this route is wrong: it answers the server
+    batch(() => this.#applyReply(reply as APIServer));
+  }
+
+  /**
+   * Store the full server object an edit answered with. `protected_mode`
+   * goes through its own one-way step.
+   */
+  #applyReply(reply: APIServer): void {
+    const changes = hydrate("server", reply, this.#collection.client, false);
+    delete (changes as Partial<typeof changes>).protectedMode;
+
+    this.#collection.updateUnderlyingObject(this.id, changes);
+    this.#collection.client.noteServerChannels(this.id);
+    this.#collection.client.applyServerProtectedMode(
       this.id,
-      hydrate(
-        "server",
-        await this.#collection.client.api.patch(
-          `/servers/${this.id as ""}/roles/ranks`,
-          {
-            ranks: roleIds,
-          },
-        ),
-        this.#collection.client,
-        false,
-      ),
+      (reply as { protected_mode?: unknown }).protected_mode,
+      true,
+    );
+  }
+
+  /**
+   * Read the state of this server's protection: its grant, seats and the
+   * protected channels this user is seated in. What it says can only lower
+   * what an app shows; it proves nothing.
+   * @throws The parsed error body, such as `{ type: "NotFound" }`
+   */
+  async fetchProtectedState(): Promise<ProtectedServerStateData> {
+    return (await this.#protectedReq(
+      "GET",
+      "protected_state",
+    )) as ProtectedServerStateData;
+  }
+
+  /**
+   * Read who has a seat in this Protected server and who asks for one
+   * (owner only).
+   * @param after `next_requests` of the page before, for the next requests
+   */
+  async fetchProtectedMembers(
+    after?: string,
+  ): Promise<ProtectedServerMembersData> {
+    return (await this.#protectedReq("GET", "protected_members", {
+      query: { after },
+    })) as ProtectedServerMembersData;
+  }
+
+  /**
+   * Ask the owner of this Protected server for a seat.
+   * @throws `{ type: "InSlowmode", retry_after }` when asked again too soon
+   */
+  async requestSeat(): Promise<void> {
+    await this.#protectedReq("POST", "seat_request");
+  }
+
+  /**
+   * Set how many people may be seated in this Protected server (owner only).
+   * @param seats Most people seated at once
+   * @returns The new state
+   */
+  async setProtectedGrant(seats: number): Promise<ProtectedServerStateData> {
+    return (await this.#protectedReq("PUT", "protected_entitlement", {
+      body: { seats },
+    })) as ProtectedServerStateData;
+  }
+
+  /**
+   * Reserve the id of a protected channel about to be made here: its first
+   * seat list is signed for that id. Follow with
+   * {@link createProtectedChannel} before it expires.
+   */
+  async reserveProtectedChannel(): Promise<ProtectedChannelReservation> {
+    return (await this.#protectedReq(
+      "POST",
+      "protected_channels/reserve",
+    )) as ProtectedChannelReservation;
+  }
+
+  /**
+   * Make a channel that is protected from its first moment, under a reserved
+   * id. When a repeated request is refused, read the state before reserving
+   * a new id: the first one may have made the channel.
+   * @param body Reserved id, name and the signed first seat list
+   * @returns The new channel
+   */
+  async createProtectedChannel(
+    body: DataCreateProtectedChannel,
+  ): Promise<Channel> {
+    const channel = (await this.#protectedReq("POST", "protected_channels", {
+      body,
+    })) as { _id: string };
+
+    const client = this.#collection.client;
+    return batch(() => {
+      const instance = client.channels.getOrCreate(
+        channel._id,
+        channel as never,
+      );
+      client.applyProtectedFlag(
+        channel._id,
+        (channel as { protected?: unknown }).protected,
+        true,
+      );
+      return instance;
+    });
+  }
+
+  #protectedReq(
+    method: string,
+    route: string,
+    options?: { body?: unknown; query?: Record<string, unknown> },
+  ): Promise<unknown> {
+    // Raw request: the routes are missing from the generated client's tables
+    return this.#collection.client.channels.apiReq(
+      method,
+      `/servers/${this.id}/${route}`,
+      options,
     );
   }
 

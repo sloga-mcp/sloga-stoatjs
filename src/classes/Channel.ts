@@ -28,7 +28,10 @@ import {
   encryptedAckId,
   isPlausibleMessageUlid,
 } from "../lib/encryptedMessage.js";
-import type { PlainWriteKind } from "../lib/encryptedOnly.js";
+import {
+  EncryptedOnlyBlockedError,
+  type GuardedWriteKind,
+} from "../lib/encryptedOnly.js";
 import {
   type DataMessageSendWithEphemeral,
   assertEphemeralSendable,
@@ -284,10 +287,11 @@ export class Channel {
   }
 
   /**
-   * Users currently trying in channel
+   * Users currently trying in channel; none once the channel was dropped,
+   * which a page still showing it may ask
    */
   get typing(): User[] {
-    return [...this.typingIds.values()].map(
+    return [...(this.typingIds ?? [])].map(
       (id) => this.#collection.client.users.get(id)!,
     );
   }
@@ -300,12 +304,12 @@ export class Channel {
   }
 
   /**
-   * Recipients of the group
+   * Recipients of the group; none once the channel was dropped
    */
   get recipients(): User[] {
-    return [
-      ...this.#collection.getUnderlyingObject(this.id).recipientIds.values(),
-    ].map((id) => this.#collection.client.users.get(id)!);
+    return [...(this.recipientIds ?? [])].map(
+      (id) => this.#collection.client.users.get(id)!,
+    );
   }
 
   /**
@@ -793,6 +797,7 @@ export class Channel {
    */
   async createWebhook(name: string): Promise<ChannelWebhook> {
     this.#assertNotProtected();
+    this.#guardPlainWrite("webhook");
     const webhook = await this.#collection.client.api.post(
       `/channels/${this.id as ""}/webhooks`,
       {
@@ -843,6 +848,7 @@ export class Channel {
     delete (changes as Partial<typeof changes>).e2eeOnly;
 
     this.#collection.updateUnderlyingObject(this.id, changes);
+    this.#collection.client.noteChannelServer(this.id);
     this.#collection.client.applyE2eeOnlyFlag(
       this.id,
       (channel as { e2ee_only?: unknown }).e2ee_only,
@@ -938,6 +944,11 @@ export class Channel {
     // Files encrypted for a protected channel go nowhere else: not to the
     // DM / Group arms below and not to the plaintext route
     assertNoProtectedFiles(msg);
+
+    // Whatever the server calls the channel now, one of a Protected server
+    // that isn't a known protected channel takes no message: refused before
+    // the DM / Group arms, which would trust the new type
+    this.#assertNoPinnedServer();
 
     // E2EE choke point — every DM send passes through here BEFORE the
     // plaintext path. The native layer decides the conversation's mode
@@ -1037,22 +1048,34 @@ export class Channel {
   }
 
   /**
-   * Run the app's plain-write guard, if one is installed, for a write of
-   * plain content into this channel. It throws to refuse. Call before the
-   * request in an `async` method so the throw is a rejection.
+   * Refuse a plain write that what this device remembers of Protected
+   * servers doesn't allow here (`Client.plainWriteRefusal`).
    */
-  #guardPlainWrite(kind: PlainWriteKind): void {
-    this.#collection.client.plainWriteGuard?.(this, kind);
+  #assertNoPinnedServer(): void {
+    const reason = this.#collection.client.plainWriteRefusal(this.id);
+    if (reason) throw new EncryptedOnlyBlockedError(reason);
   }
 
   /**
-   * Refuse a text search of a protected or pinned channel: the server holds
-   * no readable text and the query itself would leak. The pinned listing
-   * (no `query`) stays allowed (design 7.4, 7.5).
+   * Check a write of plain content into this channel: refused in a
+   * Protected server, then up to the app's plain-write guard, if one is
+   * installed. It throws to refuse. Call before the request in an `async`
+   * method so the throw is a rejection.
    */
-  #assertNoProtectedQuery(params: { query?: string | null }): void {
+  #guardPlainWrite(kind: GuardedWriteKind): void {
+    this.#collection.client.guardPlainWrite(this, kind);
+  }
+
+  /**
+   * Refuse a text search of a protected or pinned channel, or in a
+   * Protected server: the server holds no readable text and the query itself
+   * would leak. The pinned listing (no `query`) stays allowed (design 7.4,
+   * 7.5).
+   */
+  #guardQuery(params: { query?: string | null }): void {
     if (params.query !== undefined && params.query !== null) {
       this.#assertNotProtected();
+      this.#guardPlainWrite("search");
     }
   }
 
@@ -1155,22 +1178,33 @@ export class Channel {
       },
     )) as ScheduledMessageData;
 
-    this.#collection.client.scheduledMessages.set(row._id, row);
+    const client = this.#collection.client;
+    if (!client.refusesPlainRow({ channel: row.channel })) {
+      client.scheduledMessages.set(row._id, row);
+    }
     return row;
   }
 
   /**
    * Fetch the current user's pending scheduled messages in this channel
    * (strictly author-scoped server-side), refreshing
-   * {@link Client.scheduledMessages}.
+   * {@link Client.scheduledMessages}. Rows of a Protected server's channel
+   * are left out: a scheduled message is always readable.
    */
   async fetchScheduledMessages(): Promise<ScheduledMessageData[]> {
-    const rows = (await this.#collection.apiReq(
-      "GET",
-      `/channels/${this.id}/scheduled_messages`,
-    )) as ScheduledMessageData[];
+    const client = this.#collection.client;
+    const rows = (
+      (await this.#collection.apiReq(
+        "GET",
+        `/channels/${this.id}/scheduled_messages`,
+      )) as ScheduledMessageData[]
+    ).filter(
+      (row) =>
+        !client.refusesPlainRow({ channel: this.id }) &&
+        !client.refusesPlainRow({ channel: row.channel }),
+    );
 
-    const map = this.#collection.client.scheduledMessages;
+    const map = client.scheduledMessages;
     // Replace this channel's entries wholesale — a row may have fired or
     // been cancelled while we were away.
     for (const [id, row] of map) {
@@ -1357,7 +1391,7 @@ export class Channel {
   async search(
     params: Omit<DataMessageSearch, "include_users">,
   ): Promise<Message[]> {
-    this.#assertNoProtectedQuery(params);
+    this.#guardQuery(params);
     const messages = (await this.#collection.client.api.post(
       `/channels/${this.id as ""}/search`,
       params,
@@ -1381,7 +1415,7 @@ export class Channel {
     users: User[];
     members: ServerMember[] | undefined;
   }> {
-    this.#assertNoProtectedQuery(params);
+    this.#guardQuery(params);
     const data = (await this.#collection.client.api.post(
       `/channels/${this.id as ""}/search`,
       {
@@ -1445,6 +1479,7 @@ export class Channel {
   ): Promise<Channel> {
     this.#assertNotProtected();
     assertNoProtectedFiles(data);
+    this.#guardPlainWrite("thread");
     const thread = (await this.#collection.apiReq(
       "POST",
       fromMessageId
@@ -1553,6 +1588,7 @@ export class Channel {
     this.#assertNotProtected();
     assertNoProtectedFiles(data);
     assertNoProtectedFiles(data.message ?? {});
+    this.#guardPlainWrite("post");
     const response = (await this.#collection.apiReq(
       "POST",
       `/channels/${this.id}/posts`,
@@ -1589,8 +1625,9 @@ export class Channel {
    * Store the starter or last messages a forum listing answered. They
    * belong to the posts, not to this channel, so the fetch guard of
    * `#storeFetched` does not fit; but a forum listing never carries a row
-   * of a protected or pinned channel, so one that names such a channel (or
-   * an id already cached in one) is dropped before it is hydrated.
+   * of a protected or pinned channel or of a Protected server, so one that
+   * names such a channel (or an id already cached in one) is dropped before
+   * it is hydrated.
    * @param messages Rows from the response
    */
   #storePostRows(messages: APIMessage[]): Message[] {
@@ -1599,7 +1636,7 @@ export class Channel {
     for (const message of messages) {
       if (
         typeof message?.channel !== "string" ||
-        client.isProtectedChannel(message.channel)
+        client.stripsPlainRows(message.channel)
       ) {
         console.warn("[messages] dropped a forum row of a protected channel", {
           channelId: this.id,
@@ -1608,7 +1645,7 @@ export class Channel {
       }
 
       const row = client.messages.getOrCreate(message._id, message);
-      if (client.isProtectedChannel(row.channelId)) continue;
+      if (client.stripsPlainRows(row.channelId)) continue;
       rows.push(row);
     }
     return rows;
@@ -2601,6 +2638,36 @@ export class Channel {
   }
 
   /**
+   * Whether the server reports this voice channel as one without a text chat
+   * of its own.
+   */
+  get noText(): boolean {
+    return this.#collection.getUnderlyingObject(this.id).noText === true;
+  }
+
+  /**
+   * Whether this channel is in a server this device holds as Protected
+   * (`Client.isInPinnedServer`), voice channels included. Reactive. Says
+   * nothing about whether the channel is encrypted; that is
+   * `client.isProtectedChannel(id)`.
+   */
+  get inPinnedServer(): boolean {
+    return this.#collection.client.isInPinnedServer(this.id);
+  }
+
+  /**
+   * Whether nothing readable may be sent here although the channel isn't a
+   * known protected one: it is in a server this device holds as Protected.
+   * Reactive.
+   */
+  get refusesPlaintext(): boolean {
+    return (
+      this.inPinnedServer &&
+      !this.#collection.client.isProtectedChannel(this.id)
+    );
+  }
+
+  /**
    * What the server reports about this protected channel's pre-protect
    * history (S4): the boundary message id and the wipe state. Absent on
    * any other channel and on a channel protected while empty.
@@ -2653,6 +2720,9 @@ export class Channel {
     if (this.#collection.client.isProtectedChannel(channelId)) {
       throw new ProtectedChannelUnavailable();
     }
+    this.#guardPlainWrite("follow");
+    this.#collection.client.guardPlainServerWrite(serverId, "follow");
+    this.#collection.client.guardPlainWrite(channelId, "follow");
     return (await this.#collection.apiReq(
       "POST",
       `/channels/${this.id}/follow`,
@@ -2696,6 +2766,7 @@ export class Channel {
    */
   async crosspostMessage(messageId: string): Promise<void> {
     this.#assertNotProtected();
+    this.#guardPlainWrite("crosspost");
     await this.#collection.apiReq(
       "POST",
       `/channels/${this.id}/messages/${messageId}/crosspost`,
@@ -2904,13 +2975,16 @@ export class Channel {
    * would drop the body on an unknown route).
    *
    * @returns response.ok — false signals the send was refused (e.g. consent
-   * revoked mid-draw), so the capture surface can stop cleanly.
+   * revoked mid-draw), so the capture surface can stop cleanly. Also false,
+   * with no request made, when the plain-write guard refuses: the strokes
+   * are readable by the server.
    */
   async sendAnnotation(
     targetId: string,
     strokes: { points: number[]; color: number; width: number }[],
     seq: number,
   ): Promise<boolean> {
+    if (!this.#plainWriteAllowed("annotation")) return false;
     const client = this.#collection.client;
     const [headerKey, headerValue] = client.authenticationHeader;
     const response = await fetch(
@@ -3059,25 +3133,32 @@ export class Channel {
    * `ok: false` with error `EncryptionRequired`. Never rejects.
    */
   async startWatch(media: WatchMediaData): Promise<WatchResult> {
-    if (!this.#watchWriteAllowed()) return WATCH_REFUSED;
+    if (!this.#plainWriteAllowed("watch")) return WATCH_REFUSED;
     return this.#watchRequest("POST", { media });
   }
 
   /**
    * Host control write and heartbeat: the FULL host-owned state. A write
-   * that names new media is refused like `startWatch`.
+   * that names new media is refused like `startWatch`; in a Protected
+   * server every write is.
    */
   async updateWatch(data: DataWatchUpdate): Promise<WatchResult> {
-    if (data.media !== undefined && !this.#watchWriteAllowed()) {
+    if (
+      (data.media !== undefined || this.inPinnedServer) &&
+      !this.#plainWriteAllowed("watch")
+    ) {
       return WATCH_REFUSED;
     }
     return this.#watchRequest("PATCH", data);
   }
 
-  /** Whether the plain-write guard lets a watch media write through. */
-  #watchWriteAllowed(): boolean {
+  /**
+   * Whether the plain-write checks let a write through, for methods whose
+   * result says that a write was refused.
+   */
+  #plainWriteAllowed(kind: GuardedWriteKind): boolean {
     try {
-      this.#guardPlainWrite("watch");
+      this.#guardPlainWrite(kind);
       return true;
     } catch {
       return false;

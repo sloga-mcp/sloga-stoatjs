@@ -1,5 +1,3 @@
-import { batch } from "solid-js";
-
 import type { Invite, InviteResponse } from "stoat-api";
 
 import type { Client } from "../Client.js";
@@ -66,6 +64,13 @@ export class ServerPublicInvite extends PublicChannelInvite {
   readonly channelDescription?: string;
 
   /**
+   * Whether the owner of a Protected server has a Sloga staff account;
+   * `undefined` when the server can't tell, or didn't say.
+   */
+  readonly serverOwnerStaff: boolean | undefined;
+  readonly #serverProtected: boolean;
+
+  /**
    * Construct Server Invite
    * @param client Client
    * @param invite Invite
@@ -93,6 +98,25 @@ export class ServerPublicInvite extends PublicChannelInvite {
     this.channelId = invite.channel_id;
     this.channelName = invite.channel_name;
     this.channelDescription = invite.channel_description!;
+
+    // Newer than the generated type
+    const { server_protected, server_owner_staff } = invite as {
+      server_protected?: unknown;
+      server_owner_staff?: unknown;
+    };
+    this.#serverProtected = server_protected === true;
+    this.serverOwnerStaff =
+      typeof server_owner_staff === "boolean" ? server_owner_staff : undefined;
+  }
+
+  /**
+   * Whether the invite leads to a Protected server: it says so, or this
+   * device already holds the server as one.
+   */
+  get serverProtected(): boolean {
+    return (
+      this.#serverProtected || this.client!.protectedServers.has(this.serverId)
+    );
   }
 
   /**
@@ -112,17 +136,7 @@ export class ServerPublicInvite extends PublicChannelInvite {
     const invite = await this.client!.api.post(`/invites/${this.code as ""}`);
 
     if (invite.type === "Server") {
-      return batch(() => {
-        for (const channel of invite.channels) {
-          this.client!.channels.getOrCreate(channel._id, channel);
-        }
-
-        return this.client!.servers.getOrCreate(
-          invite.server._id,
-          invite.server,
-          true,
-        );
-      });
+      return this.client!.servers.adopt(invite.server, invite.channels);
     } else {
       throw "unreachable";
     }

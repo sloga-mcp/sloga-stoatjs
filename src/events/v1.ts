@@ -382,6 +382,14 @@ type ServerMessage =
       additional_context: string;
       status: string;
     }
+  | {
+      /**
+       * Something about a Protected server's seats, channels or grant
+       * changed; says only which server.
+       */
+      type: "ServerProtectionChanged";
+      server_id: string;
+    }
   | { type: "CalendarEventCreate"; event: EventData }
   | { type: "CalendarEventUpdate"; event: EventData }
   | { type: "CalendarEventInvite"; event: EventData }
@@ -685,8 +693,9 @@ function isEncryptedRow(client: Client, id: string): boolean {
 
 /**
  * Whether a server message event targets a Protected-channel row (plan D2):
- * its channel is protected or pinned, the event data carries `encrypted`,
- * or the cached row does. Such rows take only pin changes from the server.
+ * its channel is protected or pinned or in a Protected server, the event
+ * data carries `encrypted`, or the cached row does. Such rows take only pin
+ * changes from the server.
  * Unlike `isEncryptedRow`, delete, reactions and acks still apply.
  * @param client Client
  * @param channelId Channel id from the event
@@ -700,7 +709,7 @@ function isProtectedRowEvent(
   data?: object,
 ): boolean {
   return (
-    client.isProtectedChannel(channelId) ||
+    client.stripsPlainRows(channelId) ||
     (data !== undefined && carriesEncrypted(data)) ||
     (client.messages.has(id) &&
       client.messages.getUnderlyingObject(id).encrypted !== undefined)
@@ -759,7 +768,7 @@ function eventRowChannel(
  * @param message Wire message from a live event; changed in place
  */
 export function stripLiveProtectedRow(client: Client, message: Message): void {
-  if (!client.isProtectedChannel(message.channel)) return;
+  if (!client.stripsPlainRows(message.channel)) return;
   if (carriesEncrypted(message)) return;
 
   const wire = message as unknown as Record<string, unknown>;
@@ -888,6 +897,10 @@ export async function handleEvent(
         event.users?.find((user) => user.relationship === "User")?._id ??
         client.user?.id;
       if (selfId) client.protectedPins.loadFor(selfId);
+      // The Protected servers, the same way. A Ready that names another
+      // account than before drops nothing from either list
+      client.protectedServers.loadDevice();
+      if (selfId) client.protectedServers.loadFor(selfId);
 
       batch(() => {
         if (event.users) {
@@ -969,6 +982,22 @@ export async function handleEvent(
               };
               const cached = client.servers.getUnderlyingObject(server._id);
 
+              // A channel made in a Protected server meanwhile must not
+              // look like one the server hides, so its list is taken too
+              // (getOrCreate has noted it, for every server)
+              if (
+                client.protectedServers.has(server._id) &&
+                Array.isArray(server.channels) &&
+                (server.channels.length !== cached.channelIds.size ||
+                  server.channels.some((id) => !cached.channelIds.has(id)))
+              ) {
+                client.servers.updateUnderlyingObject(
+                  server._id,
+                  "channelIds",
+                  new ReactiveSet(server.channels),
+                );
+              }
+
               const allowGuests = wire.allow_guests === true;
               if (cached.allowGuests !== allowGuests) {
                 client.servers.updateUnderlyingObject(
@@ -1029,6 +1058,10 @@ export async function handleEvent(
           }
         }
 
+        // A channel deleted or closed to this user while the socket was down
+        // would otherwise stay held, and never be up to date again
+        client.dropMissingChannels(event.servers, event.channels);
+
         if (event.voice_states) {
           for (const state of event.voice_states) {
             const channel = client.channels.get(state.id);
@@ -1087,6 +1120,9 @@ export async function handleEvent(
       if (eventRowChannel(client, event._id, event.channel) === undefined) {
         break;
       }
+      // A row that isn't encrypted is not taken in a Protected server: not
+      // stored, not counted as unread and not announced
+      if (client.refusesPlainRow(event)) break;
       // A live plaintext row of a protected channel is never revealed and
       // never stashed, whatever its id says (S4, R-W4-17)
       stripLiveProtectedRow(client, event);
@@ -1472,6 +1508,7 @@ export async function handleEvent(
         }
 
         client.channels.updateUnderlyingObject(event.id, changes);
+        client.noteChannelServer(event.id);
         // A partial: absent changes nothing, true sets and pins, an explicit
         // false on a protected channel is reported as stripped (plan D1)
         client.applyProtectedFlag(
@@ -1637,6 +1674,13 @@ export async function handleEvent(
     }
     case "ServerCreate": {
       batch(() => {
+        // Cached or not, and before any channel of it is stored
+        client.applyServerProtectedMode(
+          event.server._id,
+          (event.server as { protected_mode?: unknown }).protected_mode,
+          true,
+        );
+
         if (!client.servers.has(event.server._id)) {
           for (const channel of event.channels) {
             client.channels.getOrCreate(channel._id, channel);
@@ -1663,7 +1707,19 @@ export async function handleEvent(
       });
       break;
     }
+    case "ServerProtectionChanged": {
+      if (typeof event.server_id === "string") {
+        client.emit("serverProtectionChanged", event.server_id);
+      }
+      break;
+    }
     case "ServerUpdate": {
+      // One-way, cached or not; kept out of the changes applied below
+      client.applyServerProtectedMode(
+        event.id,
+        (event.data as { protected_mode?: unknown }).protected_mode,
+        false,
+      );
       const server = client.servers.getOrPartial(event.id);
       if (server) {
         const previousServer = {
@@ -1671,6 +1727,7 @@ export async function handleEvent(
         };
 
         const changes = hydrate("server", event.data, client, false);
+        delete (changes as Partial<typeof changes>).protectedMode;
 
         if (event.clear) {
           for (const remove of event.clear) {
@@ -1713,6 +1770,7 @@ export async function handleEvent(
         }
 
         client.servers.updateUnderlyingObject(event.id, changes);
+        client.noteServerChannels(event.id);
         client.emit("serverUpdate", server, previousServer);
       }
       break;
@@ -2251,11 +2309,13 @@ export async function handleEvent(
       break;
     }
     case "CalendarEventCreate": {
+      if (client.calendarEvents.refuses(event.event)) break;
       const instance = client.calendarEvents.upsert(event.event);
       client.emit("calendarEventCreate", instance);
       break;
     }
     case "CalendarEventUpdate": {
+      if (client.calendarEvents.refuses(event.event)) break;
       // Full-object merge over a complete hydrated event; also carries
       // soft-cancel (event.cancelled === true).
       const instance = client.calendarEvents.upsert(event.event);
@@ -2271,6 +2331,7 @@ export async function handleEvent(
       break;
     }
     case "CalendarEventInvite": {
+      if (client.calendarEvents.refuses(event.event)) break;
       const instance = client.calendarEvents.upsert(event.event);
       client.emit("calendarEventInvite", instance);
       break;
@@ -2291,6 +2352,8 @@ export async function handleEvent(
       // As with Message: a trusted id never arrives this way, so it must not
       // create a row that would be shown as decrypted.
       if (isEncryptedRow(client, message._id)) break;
+      // Never encrypted, so never taken in a Protected server
+      if (client.refusesPlainRow(message)) break;
       // Live as well: never revealed, never stashed (S4, R-W4-17)
       stripLiveProtectedRow(client, message);
       if (!client.messages.has(message._id)) {
@@ -2505,7 +2568,9 @@ export async function handleEvent(
       // the call's participants over their private topics. Transient and
       // never stored; the voice store renders it only while we are in that
       // call. Note the server sends finals only — interim recognizer results
-      // stay on the speaker's own screen.
+      // stay on the speaker's own screen. Not from a call in a Protected
+      // server, where nobody sends any.
+      if (client.isInPinnedServer(event.channel_id)) break;
       client.emit("callCaption", {
         channelId: event.channel_id,
         identity: event.identity,
@@ -2520,7 +2585,9 @@ export async function handleEvent(
       // (unlike captions): both identities are server-resolved and the
       // sharer's consent allowlist was enforced server-side before this
       // fanned out. Transient — the voice store renders and fades it, only
-      // while this client is in that call.
+      // while this client is in that call. Not in a Protected server, as with
+      // captions.
+      if (client.isInPinnedServer(event.channel_id)) break;
       client.emit("callAnnotation", {
         channelId: event.channel_id,
         annotatorIdentity: event.annotator_identity,
@@ -2542,7 +2609,9 @@ export async function handleEvent(
     }
     case "WatchSessionUpdate": {
       // Private topic: reaches every session of this user; the store drops
-      // anything not for the call it is connected to.
+      // anything not for the call it is connected to. Not in a Protected
+      // server, as with captions.
+      if (client.isInPinnedServer(event.channel_id)) break;
       client.emit("watchSessionUpdate", {
         channelId: event.channel_id,
         session: event.session,
@@ -2558,7 +2627,8 @@ export async function handleEvent(
     }
     case "MessageScheduled": {
       // Author-private (this user's own pending queue, another session may
-      // have scheduled it).
+      // have scheduled it). Its text is readable, so not in a Protected server.
+      if (client.refusesPlainRow({ channel: event.message.channel })) break;
       client.scheduledMessages.set(event.message._id, event.message);
       client.emit("scheduledMessageCreate", event.message);
       break;

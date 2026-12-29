@@ -174,6 +174,11 @@ export type HydratedChannel = {
    * One-way once true: no later object lowers it.
    */
   e2eeOnly: boolean;
+  /**
+   * Whether the server reports this voice channel as one without a text
+   * chat of its own.
+   */
+  noText: boolean;
 
   lastMessageId?: string;
 
@@ -206,14 +211,15 @@ export type HydratedChannel = {
 };
 
 export const channelHydration: Hydrate<
-  // `announcement`, `spoiler`, `protected`, `protected_history` and
-  // `e2ee_only` are additive; stoat-api 0.13.5 predates them.
+  // `announcement`, `spoiler`, `protected`, `protected_history`,
+  // `e2ee_only` and `no_text` are additive; stoat-api 0.13.5 predates them.
   Merge<APIChannel | ThreadChannelData | ForumChannelData> & {
     announcement?: boolean;
     spoiler?: boolean;
     protected?: boolean;
     protected_history?: ChannelProtectedHistory;
     e2ee_only?: boolean;
+    no_text?: boolean;
   },
   HydratedChannel
 > = {
@@ -233,6 +239,7 @@ export const channelHydration: Hydrate<
     protected: "protected",
     protected_history: "protectedHistory",
     e2ee_only: "e2eeOnly",
+    no_text: "noText",
     parent_channel: "parentChannelId",
     origin_message_id: "originMessageId",
     creator: "creatorId",
@@ -311,6 +318,7 @@ export const channelHydration: Hydrate<
     e2eeOnly: (channel) =>
       channel.e2ee_only === true &&
       (channel.channel_type ?? "Group") === "Group",
+    noText: (channel) => channel.no_text === true,
     // Present exactly while the SERVER would accept a `join_call` here. The
     // wire object carries `voice` on groups and server text channels, and
     // with it `disabled` (not in the generated API type yet), which keeps a
@@ -377,5 +385,6 @@ export const channelHydration: Hydrate<
     spoiler: false,
     protected: false,
     e2eeOnly: false,
+    noText: false,
   }),
 };

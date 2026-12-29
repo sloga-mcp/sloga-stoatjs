@@ -63,7 +63,8 @@ export class MessageCollection extends ClassCollection<
    * an ordinary one and have its text shown there. No fetch of a channel
    * legitimately answers rows of another, so this holds for every channel.
    * A cached partial is replaced whole: nothing an earlier event wrote on
-   * it survives under the fetched row. Logs ids only.
+   * it survives under the fetched row. A row that isn't encrypted is dropped
+   * as well in a Protected server. Logs ids only.
    * @param channelId Channel that was fetched
    * @param data Row from the response
    * @returns The stored row, or `undefined` when it was dropped
@@ -80,6 +81,8 @@ export class MessageCollection extends ClassCollection<
       return undefined;
     }
 
+    if (this.client.refusesPlainRow(data)) return undefined;
+
     if (this.has(id) && this.isPartial(id)) this.delete(id);
 
     const row = this.getOrCreate(id, data);
@@ -95,7 +98,8 @@ export class MessageCollection extends ClassCollection<
   }
 
   /**
-   * Get or create
+   * Get or create. A row that isn't encrypted is never stored or announced
+   * in a Protected server: what comes back for it is empty and in no list.
    * @param id Id
    * @param data Data
    * @param isNew Whether this object is new
@@ -103,6 +107,8 @@ export class MessageCollection extends ClassCollection<
   getOrCreate(id: string, data: APIMessage, isNew = false): Message {
     if (this.has(id) && !this.isPartial(id)) {
       return this.get(id)!;
+    } else if (this.client.refusesPlainRow(data)) {
+      return new Message(this, id);
     } else {
       const instance = new Message(this, id);
       this.create(id, "message", instance, this.client, data);

@@ -385,3 +385,8 @@ export type {
 } from "../lib/protected.js";
 export { ProtectedPinSet } from "../lib/protectedPins.js";
 export type { ProtectedPinStorage } from "../lib/protectedPins.js";
+export { ProtectedServerPins } from "../lib/protectedServerPins.js";
+export type {
+  NativeServerPins,
+  ProtectedServerGate,
+} from "../lib/protectedServerPins.js";

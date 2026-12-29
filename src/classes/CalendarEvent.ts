@@ -290,9 +290,22 @@ export class CalendarEvent {
 
   /**
    * Edit this event. Time/recurrence changes recompute derived fields
-   * server-side; the returned event replaces the cached one.
+   * server-side; the returned event replaces the cached one. Refused before
+   * any request in a Protected server.
    */
   async edit(data: DataEditEvent): Promise<void> {
+    const client = this.#collection.client;
+    client.guardPlainServerWrite(this.serverId, "calendar");
+    // The channel the event already has may be one this user can't see. That
+    // alone is no reason to refuse; being tied to a Protected server is
+    const linked = this.channelId;
+    if (
+      linked &&
+      (client.channels.has(linked) || client.isInPinnedServer(linked))
+    ) {
+      client.guardPlainWrite(linked, "calendar");
+    }
+    if (data.channel) client.guardPlainWrite(data.channel, "calendar");
     const event = (await this.#collection.apiReq(
       "PATCH",
       `/events/event/${this.id}`,

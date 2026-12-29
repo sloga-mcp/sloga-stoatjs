@@ -311,12 +311,13 @@ export class Message {
 
   /**
    * Whether this is a Protected-channel row: it carries `encrypted`, or its
-   * channel is protected or pinned on this client
+   * channel is protected or pinned on this client, or in a server held as
+   * Protected
    */
   get #isProtectedRow(): boolean {
     return (
       this.encrypted !== undefined ||
-      this.#collection.client.isProtectedChannel(this.channelId)
+      this.#collection.client.stripsPlainRows(this.channelId)
     );
   }
 
@@ -398,16 +399,16 @@ export class Message {
   }
 
   /**
-   * Run the app's plain-write guard, if one is installed, for a write of
-   * plain content into a channel (this message's own by default). It
-   * throws to refuse. A channel this client does not hold is not checked;
-   * the server still refuses.
+   * Check a write of plain content into a channel (this message's own by
+   * default) and run the app's plain-write guard, if one is installed. It
+   * throws to refuse. For a channel this client does not hold only what
+   * this device remembers of it is checked; the server still refuses.
    */
   #guardPlainWrite(
     kind: PlainWriteKind,
-    channel: Channel | undefined,
+    channel: Channel | string = this.channel ?? this.channelId,
   ): void {
-    if (channel) this.#collection.client.plainWriteGuard?.(channel, kind);
+    this.#collection.client.guardPlainWrite(channel, kind);
   }
 
   /**
@@ -816,12 +817,7 @@ export class Message {
       throw new ProtectedChannelUnavailable();
     }
     // The plain copy lands in the destination
-    this.#guardPlainWrite(
-      "forward",
-      typeof destination === "string"
-        ? this.#collection.client.channels.get(destinationId)
-        : destination,
-    );
+    this.#guardPlainWrite("forward", destination);
 
     const message = (await this.#collection.client.channels.apiReq(
       "POST",

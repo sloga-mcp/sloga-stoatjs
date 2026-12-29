@@ -32,6 +32,7 @@ export type {
 export type { DirectMessageStatus } from "./lib/messageStatus.js";
 export * from "./lib/mfaMethods.js";
 export * from "./lib/protectedHistory.js";
+export * from "./lib/protectedServer.js";
 export * from "./lib/regex.js";
 export type * from "./lib/watch.js";
 export * from "./permissions/definitions.js";

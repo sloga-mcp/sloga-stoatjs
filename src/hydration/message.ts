@@ -143,7 +143,8 @@ type MessageInput = Merge<Message> & {
 /**
  * Whether a wire message is a protected row whose server-controlled text
  * must not be stored (plan D25): it carries `encrypted`, or its channel is
- * protected or pinned on this client. The one exception (S4, design 9.5):
+ * protected or pinned on this client, or in a server held as Protected
+ * (`Client.stripsPlainRows`). The one exception (S4, design 9.5):
  * a row without `encrypted` that the channel's verified reveal covers
  * (`Client.revealPreProtectRows`); with no reveal the answer is unchanged.
  * @param message Wire message
@@ -154,7 +155,7 @@ function isProtectedRow(message: MessageInput, ctx: unknown): boolean {
   const client = ctx as Client | undefined;
   if (
     typeof message.channel !== "string" ||
-    client?.isProtectedChannel?.(message.channel) !== true
+    client?.stripsPlainRows?.(message.channel) !== true
   ) {
     return false;
   }

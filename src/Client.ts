@@ -65,7 +65,13 @@ import {
 import type { HydratedServer } from "./hydration/server.js";
 import type { HydratedServerMember } from "./hydration/serverMember.js";
 import type { HydratedUser } from "./hydration/user.js";
-import type { PlainWriteKind } from "./lib/encryptedOnly.js";
+import {
+  EncryptedOnlyBlockedError,
+  type GuardedWriteKind,
+  PROTECTED_SERVER_REASON,
+  SERVER_CHECKING_REASON,
+  type ServerWriteKind,
+} from "./lib/encryptedOnly.js";
 import {
   type DirectMessageStatus,
   READY_DELIVERED_LIMIT,
@@ -73,12 +79,13 @@ import {
   isStatusPointer,
   mergeDirectMessageStatus,
 } from "./lib/messageStatus.js";
-import { stripProtectedFlags } from "./lib/protected.js";
+import { carriesEncrypted, stripProtectedFlags } from "./lib/protected.js";
 import {
   type PreProtectReveal,
   ProtectedHistoryState,
 } from "./lib/protectedHistory.js";
 import { ProtectedPinSet } from "./lib/protectedPins.js";
+import { ProtectedServerPins } from "./lib/protectedServerPins.js";
 import {
   RE_CHANNELS,
   RE_CUSTOM_EMOJI,
@@ -158,6 +165,20 @@ export type ClientConfiguration = RevoltConfig & {
      * it. Read through `Client.ephemeralDmSupported`
      */
     ephemeral_dm?: boolean;
+
+    /**
+     * What the server offers for encrypted text channels. Only the fields
+     * for Protected servers are typed here; each is absent on servers that
+     * predate it.
+     */
+    protected_channels?: {
+      /** Whether Protected servers can be made here */
+      servers?: boolean;
+      /** Most text channels a Protected server holds */
+      server_max_text_channels?: number;
+      /** Sizes on offer: people seated at once and devices per person */
+      server_sizes?: { seats: number; devices: number }[];
+    };
 
     livekit: RevoltConfig["features"]["livekit"] & {
       /**
@@ -305,6 +326,12 @@ export type Events = {
   serverLeave: [server: HydratedServer];
   serverRoleUpdate: [server: Server, roleId: string, previousRole: Role];
   serverRoleDelete: [server: Server, roleId: string, role: Role];
+  /**
+   * Something about a Protected server's seats, channels or grant changed.
+   * Carries only the server's id: read its state again to learn what. The
+   * server may not be in the cache.
+   */
+  serverProtectionChanged: [serverId: string];
 
   serverMemberUpdate: [
     member: ServerMember,
@@ -709,6 +736,15 @@ export type ClientOptions = Partial<EventClientOptions> & {
 };
 
 /**
+ * Whether a channel type is a private chat, which belongs to no server.
+ */
+function isPrivateChannelType(type: string | undefined): boolean {
+  return (
+    type === "SavedMessages" || type === "DirectMessage" || type === "Group"
+  );
+}
+
+/**
  * Stoat.js Clients
  */
 export class Client extends AsyncEventEmitter<Events> {
@@ -755,8 +791,17 @@ export class Client extends AsyncEventEmitter<Events> {
    * type; it throws (an `EncryptedOnlyBlockedError`) to refuse and the
    * request is then never made. A send the E2EE adapter handled does not
    * call it. Unset, nothing changes.
+   *
+   * Writes into a Protected server are refused by the client itself, before
+   * this is asked (see {@link Client.plainWriteRefusal}).
    */
-  plainWriteGuard?: (channel: Channel, kind: PlainWriteKind) => void;
+  plainWriteGuard?: (channel: Channel, kind: GuardedWriteKind) => void;
+
+  /**
+   * The twin of {@link plainWriteGuard} for writes that name a server and
+   * no channel, such as a calendar event.
+   */
+  plainServerWriteGuard?: (serverId: string, kind: ServerWriteKind) => void;
 
   /**
    * Channel ids this device has seen protected (one-way, persisted per user
@@ -766,6 +811,17 @@ export class Client extends AsyncEventEmitter<Events> {
   readonly protectedPins = new ProtectedPinSet();
 
   /**
+   * Servers this device has seen Protected and the channels it saw in them
+   * (one-way, persisted per user by the SDK itself; loaded at the top of
+   * Ready). A server on it takes no plain write from this client and shows
+   * no row that isn't encrypted, whatever the server reports later.
+   */
+  readonly protectedServers: ProtectedServerPins = new ProtectedServerPins({
+    heldServerOf: (channelId) => this.#heldServerOf(channelId),
+    onChange: () => this.#dropPlainRows(),
+  });
+
+  /**
    * Verified reveal of pre-protect rows (S4): which plaintext rows of a
    * protected channel keep their server fields. In memory only, and written
    * only through {@link Client.revealPreProtectRows} and
@@ -773,6 +829,19 @@ export class Client extends AsyncEventEmitter<Events> {
    * stored stripped.
    */
   readonly protectedHistory = new ProtectedHistoryState();
+
+  /**
+   * Channel -> every server that lists it now or did so earlier in this
+   * session. In memory only; nothing is ever taken out, so a list changed
+   * later frees no channel.
+   */
+  readonly #listedIn = new ReactiveMap<string, readonly string[]>();
+
+  /**
+   * Channels stored or changed since this connection was begun, or since its
+   * Ready (see {@link Client.dropMissingChannels}).
+   */
+  readonly #freshChannels = new Set<string>();
 
   /**
    * Channels whose server object most recently STRIPPED `protected` this
@@ -1019,6 +1088,7 @@ export class Client extends AsyncEventEmitter<Events> {
           });
           break;
         case ConnectionState.Connecting:
+          this.#freshChannels.clear();
           this.emit("connecting");
           break;
         case ConnectionState.Disconnected:
@@ -1284,6 +1354,406 @@ export class Client extends AsyncEventEmitter<Events> {
       this.channels.getUnderlyingObject(channelId).protected === true ||
       this.protectedPins.has(channelId)
     );
+  }
+
+  /**
+   * The server a held channel object names; `undefined` for a private chat
+   * and for a channel this client doesn't hold.
+   */
+  #heldServerOf(channelId: string): string | undefined {
+    if (!this.channels.has(channelId)) return undefined;
+    const channel = this.channels.getUnderlyingObject(channelId);
+    if (isPrivateChannelType(channel.channelType)) return undefined;
+    return channel.serverId;
+  }
+
+  /**
+   * Every server a channel is tied to on this client: the one its object
+   * names, the one this device remembers for it, those that list it, and the
+   * same of its parent when it is a thread. A list can name any channel, so
+   * two answers leave lists out. `named`: an object or this device's memory
+   * tells a server. `incomplete`: they don't, for the parent or for a
+   * channel that belongs in a server.
+   */
+  #serversOf(channelId: string): {
+    ids: string[];
+    named: boolean;
+    incomplete: boolean;
+  } {
+    const pins = this.protectedServers;
+    const named = (id: string) =>
+      [
+        this.channels.getUnderlyingObject(id).serverId,
+        pins.serverOf(id),
+      ].filter(
+        (server): server is string => typeof server === "string" && !!server,
+      );
+
+    const { channelType, parentChannelId } =
+      this.channels.getUnderlyingObject(channelId);
+    const own = named(channelId);
+    const parents = parentChannelId ? named(parentChannelId) : [];
+    const listed = [channelId, parentChannelId].flatMap(
+      (id) => (id && this.#listedIn.get(id)) || [],
+    );
+    return {
+      ids: [...own, ...parents, ...listed],
+      named: own.length + parents.length > 0,
+      incomplete: parentChannelId
+        ? !parents.length
+        : channelType !== undefined &&
+          !isPrivateChannelType(channelType) &&
+          !own.length,
+    };
+  }
+
+  /**
+   * Whether a channel is in a server this device holds as Protected:
+   * {@link Client.pinnedServerOf} tells one. A server channel or a thread
+   * parent whose server can't be told counts too while any server is held as
+   * Protected. Voice channels included; says nothing about whether the
+   * channel itself is encrypted ({@link Client.isProtectedChannel}).
+   * Reactive (Solid).
+   * @param channelId Channel id
+   */
+  isInPinnedServer(channelId: string): boolean {
+    const pins = this.protectedServers;
+    if (!pins.any) return false;
+    const { ids, incomplete } = this.#serversOf(channelId);
+    return incomplete || ids.some((id) => pins.has(id));
+  }
+
+  /**
+   * The Protected server a channel is tied to on this device: the one its
+   * object names, the one remembered for it, one that lists it, or the same
+   * of its thread parent. Unlike {@link ProtectedServerPins.serverOf} it also
+   * answers for a listed channel whose object names another server. Reactive
+   * (Solid).
+   * @param channelId Channel id
+   */
+  pinnedServerOf(channelId: string): string | undefined {
+    const pins = this.protectedServers;
+    if (!pins.any) return undefined;
+    return this.#serversOf(channelId).ids.find((id) => pins.has(id));
+  }
+
+  /**
+   * Whether anything on this client says that a channel is, or once was, in
+   * a server, whatever type its object claims now. Reactive (Solid).
+   * @param channelId Channel id
+   */
+  seenInServer(channelId: string): boolean {
+    return (
+      this.#serversOf(channelId).ids.length > 0 ||
+      !!this.channels.getUnderlyingObject(channelId).parentChannelId ||
+      // Only a server's channel can be protected
+      this.isProtectedChannel(channelId)
+    );
+  }
+
+  /**
+   * Whether a server lists a channel, or did so earlier in this session.
+   * Reactive (Solid).
+   * @internal
+   * @param serverId Server id
+   * @param channelId Channel id
+   */
+  isListedBy(serverId: string, channelId: string): boolean {
+    return this.#listedIn.get(channelId)?.includes(serverId) === true;
+  }
+
+  /**
+   * Drop the held channels of Protected servers that a Ready no longer has:
+   * deleted while this client was away, or closed to this user. Announced as
+   * any deleted channel. Threads of a dropped channel go with it, unless that
+   * Ready has them. An ordinary server's channels stay held.
+   *
+   * Only the channel objects go. What this device holds of them stays: which
+   * server they belong to, that they are protected, their encrypted rows.
+   * One that comes back is judged by that, whatever it claims to be, so a
+   * server gains no more by leaving a channel out than by deleting it.
+   *
+   * Kept are a channel tied to another Protected server as well, since it
+   * shows that the servers disagree, and one stored or changed since this
+   * connection was begun, which the Ready may be too old to have. A Ready
+   * without any channel, or a server in it without a list, tells nothing.
+   * @internal
+   * @param servers The Ready's servers
+   * @param channels The Ready's channels
+   */
+  dropMissingChannels(
+    servers: readonly { _id: string; channels?: string[] }[] | undefined,
+    channels: readonly { _id: string }[] | undefined,
+  ): void {
+    const fresh = new Set(this.#freshChannels);
+    this.#freshChannels.clear();
+    if (!channels?.length) return;
+
+    const pins = this.protectedServers;
+    const present = new Set(channels.map(({ _id }) => _id));
+    for (const { _id: serverId, channels: list } of servers ?? []) {
+      if (!pins.has(serverId) || !Array.isArray(list)) continue;
+
+      const missing = this.channels.filter(
+        ({ id }) =>
+          !present.has(id) &&
+          !fresh.has(id) &&
+          this.#heldServerOf(id) === serverId &&
+          pins.serverOf(id) === serverId &&
+          this.#serversOf(id).ids.every(
+            (other) => other === serverId || !pins.has(other),
+          ),
+      );
+      const gone = new Set(
+        missing.filter(({ isThread }) => !isThread).map(({ id }) => id),
+      );
+      for (const { id, isThread, parentChannelId } of missing) {
+        if (isThread && gone.has(parentChannelId!)) gone.add(id);
+      }
+
+      for (const id of gone) {
+        const channel = this.channels.get(id)!;
+        // A pending timer could bring the channel back as a partial
+        for (const timer of Object.values(channel._typingTimers)) {
+          clearTimeout(timer);
+        }
+        channel._typingTimers = {};
+        this.emit("channelDelete", this.channels.getUnderlyingObject(id));
+        this.channels.delete(id);
+      }
+
+      // Deleting took the ids out of the list as well. One that is listed
+      // still has its place there, for when the channel is opened again
+      if (list.some((id) => gone.has(id))) {
+        this.servers.updateUnderlyingObject(
+          serverId,
+          "channelIds",
+          new ReactiveSet(list),
+        );
+      }
+    }
+  }
+
+  /**
+   * Take in the channel list of a server object. Call it wherever one was
+   * stored or changed. Rows cached for a channel that a Protected server
+   * turns out to list are dropped.
+   * @internal
+   * @param serverId Server id
+   * @param list The object's list; by default the one now held
+   */
+  noteServerChannels(serverId: string, list?: Iterable<string>): void {
+    const fresh = untrack(() =>
+      batch(() => {
+        const ids =
+          list ?? this.servers.getUnderlyingObject(serverId).channelIds ?? [];
+        let added = false;
+        for (const id of ids) {
+          const servers = this.#listedIn.get(id) ?? [];
+          if (typeof id !== "string" || servers.includes(serverId)) continue;
+          this.#listedIn.set(id, [...servers, serverId]);
+          added = true;
+        }
+        return added && this.protectedServers.has(serverId);
+      }),
+    );
+    if (fresh) this.#dropPlainRows();
+  }
+
+  /**
+   * Whether readable text of this channel's rows is kept out of the client:
+   * the channel is protected or pinned, or it is in a Protected server. The
+   * one predicate for storing, showing and announcing rows.
+   * @param channelId Channel id
+   */
+  stripsPlainRows(channelId: string): boolean {
+    return (
+      this.isProtectedChannel(channelId) || this.isInPinnedServer(channelId)
+    );
+  }
+
+  /**
+   * Whether a row is not taken at all: it isn't encrypted and its channel
+   * is in a Protected server. Left alone are the rows the E2EE adapter made
+   * on this device and the ones a verified reveal covers.
+   * @param row Row id, channel id and `encrypted` payload, if any
+   */
+  refusesPlainRow(row: {
+    _id?: unknown;
+    channel?: unknown;
+    encrypted?: unknown;
+  }): boolean {
+    if (typeof row.channel !== "string" || carriesEncrypted(row)) return false;
+    if (!this.isInPinnedServer(row.channel)) return false;
+    if (typeof row._id !== "string") return true;
+    if (this.e2ee?.isEncryptedMessage(row._id) === true) return false;
+    return !this.protectedHistory.covers(row.channel, {
+      id: row._id,
+      encrypted: false,
+    });
+  }
+
+  /**
+   * Remove cached rows {@link Client.refusesPlainRow} would not take today
+   * and announce them as deleted, so open lists drop them. For rows that
+   * arrived before the server was known to be Protected. Calendar events and
+   * scheduled messages of such a server go the same way.
+   * @param only One channel's rows; every channel's by default
+   */
+  #dropPlainRows(only?: string): void {
+    if (!this.protectedServers.any) return;
+
+    batch(() => {
+      for (const event of this.calendarEvents.toList()) {
+        if (!this.calendarEvents.refuses(event)) continue;
+        // Listeners read their list again, then the event goes
+        this.emit("calendarEventUpdate", event);
+        this.calendarEvents.delete(event.id);
+      }
+
+      for (const [id, { channel }] of [...this.scheduledMessages]) {
+        if (!this.refusesPlainRow({ channel })) continue;
+        this.scheduledMessages.delete(id);
+        this.emit("scheduledMessageCancel", id, channel);
+      }
+
+      const gone = new Map<string, HydratedMessage[]>();
+      for (const id of [...this.messages.keys()]) {
+        const row = this.messages.getUnderlyingObject(id);
+        const { channelId: channel, encrypted } = row;
+        if (only !== undefined && channel !== only) continue;
+        if (!this.refusesPlainRow({ _id: id, channel, encrypted })) continue;
+
+        const rows = gone.get(channel);
+        if (rows) rows.push(row);
+        else gone.set(channel, [row]);
+        this.messages.delete(id);
+        this.protectedHistory.dropStash(id);
+      }
+
+      for (const [channelId, rows] of gone) {
+        this.emit("messageDeleteBulk", rows, this.channels.get(channelId));
+      }
+    });
+  }
+
+  /**
+   * Remember the server a held channel object names, and drop rows cached
+   * for the channel that a Protected server doesn't take. Call it when a
+   * channel object was stored or changed.
+   * @internal
+   * @param channelId Channel id
+   */
+  noteChannelServer(channelId: string): void {
+    this.#freshChannels.add(channelId);
+    const serverId = this.#heldServerOf(channelId);
+    if (serverId) this.protectedServers.bindChannel(channelId, serverId);
+    if (this.isInPinnedServer(channelId)) this.#dropPlainRows(channelId);
+  }
+
+  /**
+   * Apply a server object's `protected_mode`. `true` lists the server on
+   * this device for good, cached or not. Without it only the record of what
+   * the server says changes; {@link Client.protectedServers} never does.
+   * The caller must keep the field out of the changes it applies itself.
+   * @param serverId Server id
+   * @param value The object's `protected_mode` value (absent = `undefined`)
+   * @param full Whether the object is a full server rather than a partial
+   */
+  applyServerProtectedMode(
+    serverId: string,
+    value: unknown,
+    full: boolean,
+  ): void {
+    const on = value === true;
+    if (on) this.protectedServers.add(serverId);
+    if (!on && !full && value !== false) return;
+    if (!this.servers.has(serverId)) return;
+    if (this.servers.getUnderlyingObject(serverId).protectedMode !== on) {
+      this.servers.updateUnderlyingObject(serverId, "protectedMode", on);
+    }
+  }
+
+  /**
+   * Whether this device refuses readable content for a server, such as a
+   * calendar event: it holds the server as Protected. Reactive (Solid).
+   *
+   * While {@link ProtectedServerPins.gate} is `"checking"` writes are
+   * refused in every server, which this does not say.
+   * @param serverId Server id
+   */
+  serverRefusesPlaintext(serverId: string): boolean {
+    return this.protectedServers.has(serverId);
+  }
+
+  /**
+   * Why a plain write into a channel is refused by what this device
+   * remembers, or `undefined` when it isn't: the channel is in a Protected
+   * server, nothing at all is known about it while such a server is held,
+   * or the list isn't read yet and it is not a private chat. One that claims
+   * to be a private chat but was seen in a server waits too.
+   * @param channelId Channel id
+   * @returns `PROTECTED_SERVER_REASON`, `SERVER_CHECKING_REASON` or
+   * `undefined`
+   */
+  plainWriteRefusal(channelId: string): string | undefined {
+    if (this.isInPinnedServer(channelId)) return PROTECTED_SERVER_REASON;
+
+    const pins = this.protectedServers;
+    const type = this.channels.getUnderlyingObject(channelId).channelType;
+    if (isPrivateChannelType(type) && !this.seenInServer(channelId)) {
+      return undefined;
+    }
+    if (type === undefined && pins.any && !this.#serversOf(channelId).named) {
+      return PROTECTED_SERVER_REASON;
+    }
+    return pins.gate === "checking" ? SERVER_CHECKING_REASON : undefined;
+  }
+
+  /**
+   * The same for a write that names a server. Without a server id it is
+   * refused while any server is held as Protected.
+   * @param serverId Server id
+   */
+  plainServerWriteRefusal(serverId: string | undefined): string | undefined {
+    const pins = this.protectedServers;
+    if (serverId ? pins.has(serverId) : pins.any) {
+      return PROTECTED_SERVER_REASON;
+    }
+    return pins.gate === "checking" ? SERVER_CHECKING_REASON : undefined;
+  }
+
+  /**
+   * Check a plain write before its request: refused into a Protected
+   * server, then handed to {@link plainWriteGuard} for a channel this
+   * client holds. Throws an `EncryptedOnlyBlockedError` to refuse.
+   * @internal
+   * @param channel Channel, or the id of one that may not be held
+   * @param kind What is about to be written
+   */
+  guardPlainWrite(channel: Channel | string, kind: GuardedWriteKind): void {
+    const channelId = typeof channel === "string" ? channel : channel.id;
+    const reason = this.plainWriteRefusal(channelId);
+    if (reason) throw new EncryptedOnlyBlockedError(reason);
+
+    const held =
+      typeof channel === "string" ? this.channels.get(channel) : channel;
+    if (held) this.plainWriteGuard?.(held, kind);
+  }
+
+  /**
+   * The same for a write that names a server.
+   * @internal
+   * @param serverId Server id, if known
+   * @param kind What is about to be written
+   */
+  guardPlainServerWrite(
+    serverId: string | undefined,
+    kind: ServerWriteKind,
+  ): void {
+    const reason = this.plainServerWriteRefusal(serverId);
+    if (reason) throw new EncryptedOnlyBlockedError(reason);
+    if (serverId) this.plainServerWriteGuard?.(serverId, kind);
   }
 
   /**
@@ -2160,17 +2630,23 @@ export class Client extends AsyncEventEmitter<Events> {
    * @param tag Tag
    * @param file File
    * @param uploadUrl Media server upload route
-   * @param channel Channel the file is meant for (a message attachment).
-   *   When given, {@link plainWriteGuard} runs first with `"upload"` and
-   *   nothing is uploaded if it throws.
+   * @param target Where the file is meant to go: the channel of a message
+   *   attachment, or `{ serverId }` for a picture of a server's calendar
+   *   event. The plain-write guards run first and nothing is uploaded if
+   *   they throw. An `attachments` upload that names neither may be for any
+   *   server, so it is refused while this device holds a Protected one.
+   *   Avatars, icons and banners need none.
    */
   async uploadFile(
     tag: string,
     file: File,
     uploadUrl?: string,
-    channel?: Channel,
+    target?: Channel | { serverId: string },
   ): Promise<string> {
-    if (channel) this.plainWriteGuard?.(channel, "upload");
+    if (target && "id" in target) this.guardPlainWrite(target, "upload");
+    else if (target || tag === "attachments") {
+      this.guardPlainServerWrite(target?.serverId, "calendar");
+    }
 
     const body = new FormData();
     body.append("file", file);

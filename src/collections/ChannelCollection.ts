@@ -63,6 +63,7 @@ export class ChannelCollection extends ClassCollection<
     } else {
       const instance = new Channel(this, id);
       this.create(id, "channel", instance, this.client, data);
+      this.client.noteChannelServer(id);
       if (isNew) this.client.emit("channelCreate", instance);
       return instance;
     }
@@ -113,6 +114,7 @@ export class ChannelCollection extends ClassCollection<
     options?: {
       body?: unknown;
       query?: Record<string, unknown> | undefined;
+      headers?: Record<string, string>;
     },
   ): Promise<unknown> {
     const api = this.client.api as unknown as {
@@ -134,6 +136,7 @@ export class ChannelCollection extends ClassCollection<
       headers: {
         ...api.auth,
         ...(options?.body ? { "Content-Type": "application/json" } : {}),
+        ...options?.headers,
       },
       body: options?.body ? JSON.stringify(options.body) : undefined,
     });
